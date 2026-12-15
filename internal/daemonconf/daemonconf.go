@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -31,6 +33,12 @@ type Config struct {
 	Addressing string `yaml:"addressing"`
 	AllowNet   string `yaml:"allow_net"` // seules ces adresses peuvent joindre le proxy
 	UIPort     int    `yaml:"ui_port"`   // interface web, sur 127.0.0.1
+
+	// Limites communes à toutes les previews (tranche preview.slice) : ce qui
+	// reste sert à SSH, WireGuard, au daemon et aux agents.
+	CPUTotal    float64 `yaml:"cpu_total"`    // cœurs
+	MemoryTotal string  `yaml:"memory_total"` // par exemple 24G
+	TasksTotal  int     `yaml:"tasks_total"`  // process et threads
 }
 
 func Path() string {
@@ -101,6 +109,26 @@ func (c *Config) defaults() error {
 	}
 	if c.AllowNet == "" {
 		c.AllowNet = "10.77.0.0/24"
+	}
+	ncpu := float64(runtime.NumCPU())
+	if c.CPUTotal == 0 {
+		c.CPUTotal = max(1, ncpu-2)
+	}
+	if c.CPUTotal < 0.5 || c.CPUTotal > ncpu {
+		return fmt.Errorf("cpu_total %g : entre 0.5 et %g (cœurs de la machine)", c.CPUTotal, ncpu)
+	}
+	if c.MemoryTotal == "" {
+		c.MemoryTotal = "24G"
+	}
+	c.MemoryTotal = strings.ToUpper(strings.TrimSpace(c.MemoryTotal))
+	if !regexp.MustCompile(`^[1-9][0-9]*[MGT]$`).MatchString(c.MemoryTotal) {
+		return fmt.Errorf("memory_total invalide %q (exemple : 24G)", c.MemoryTotal)
+	}
+	if c.TasksTotal == 0 {
+		c.TasksTotal = 8192
+	}
+	if c.TasksTotal < 256 {
+		return fmt.Errorf("tasks_total %d : 256 au moins", c.TasksTotal)
 	}
 	switch c.Mode {
 	case ModeLocal, ModeWireGuard:

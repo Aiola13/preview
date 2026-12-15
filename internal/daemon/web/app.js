@@ -133,6 +133,7 @@ async function refreshDetail() {
   add("branche", p.branch);
   add("type", p.type);
   if (p.memory_bytes) add("mémoire", human(p.memory_bytes) + " / " + human(p.memory_max));
+  if (p.cpu_limit) add("cpu", Math.round(p.cpu_percent || 0) + " % / " + p.cpu_limit + " cœurs");
   add("activité", ago(p.last_activity));
   add("dossier", p.path);
   $("d-error").textContent = p.last_error || "";

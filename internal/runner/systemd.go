@@ -24,6 +24,8 @@ type Spec struct {
 	Env     map[string]string
 	EnvFile string        // chemin absolu, déjà vérifié
 	Memory  string        // MemoryMax, par exemple 2G
+	CPU     float64       // CPUQuota en cœurs, 0 pour aucun
+	Slice   string        // tranche systemd commune (limites globales)
 	LogPath string        // stdout et stderr y sont ajoutés
 	Timeout time.Duration // RuntimeMaxSec, 0 pour aucun
 }
@@ -34,9 +36,17 @@ func (s Spec) args(wait bool) []string {
 		"--property=MemoryMax=" + s.Memory,
 		"--property=MemorySwapMax=0",
 		"--property=OOMPolicy=stop",
+		// Les previews passent après le reste du compte dev (agents, shell).
+		"--property=CPUWeight=50",
 		"--property=TimeoutStopSec=10",
 		"--property=StandardOutput=append:" + s.LogPath,
 		"--property=StandardError=append:" + s.LogPath,
+	}
+	if s.Slice != "" {
+		a = append(a, "--slice="+s.Slice)
+	}
+	if s.CPU > 0 {
+		a = append(a, fmt.Sprintf("--property=CPUQuota=%d%%", int(s.CPU*100+0.5)))
 	}
 	if s.EnvFile != "" {
 		a = append(a, "--property=EnvironmentFile="+s.EnvFile)
@@ -123,8 +133,10 @@ type State struct {
 	Sub       string // running, exited, dead…
 	Result    string // success, exit-code, oom-kill, timeout…
 	ExitCode  int
-	Memory    int64 // octets, -1 si inconnu
-	MemoryMax int64 // octets, -1 si illimité
+	Memory    int64   // octets, -1 si inconnu
+	MemoryMax int64   // octets, -1 si illimité
+	CPUNSec   int64   // temps CPU consommé, -1 si inconnu
+	CPUQuota  float64 // cœurs, 0 si illimité
 	Since     time.Time
 }
 
@@ -133,8 +145,8 @@ func (s State) Running() bool {
 }
 
 func (Runner) State(ctx context.Context, unit string) (State, error) {
-	out, err := systemctl(ctx, "show", unit, "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,MemoryCurrent,MemoryMax,ActiveEnterTimestampMonotonic,ActiveEnterTimestamp")
-	st := State{Memory: -1, MemoryMax: -1}
+	out, err := systemctl(ctx, "show", unit, "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,MemoryCurrent,MemoryMax,CPUUsageNSec,CPUQuotaPerSecUSec,ActiveEnterTimestampMonotonic,ActiveEnterTimestamp")
+	st := State{Memory: -1, MemoryMax: -1, CPUNSec: -1}
 	if err != nil {
 		return st, fmt.Errorf("systemctl show %s : %v : %s", unit, err, out)
 	}
@@ -159,6 +171,15 @@ func (Runner) State(ctx context.Context, unit string) (State, error) {
 		case "MemoryMax":
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 				st.MemoryMax = n
+			}
+		case "CPUUsageNSec":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				st.CPUNSec = n
+			}
+		case "CPUQuotaPerSecUSec":
+			// « 2s » pour 2 cœurs, « 500ms » pour un demi, « infinity » sinon.
+			if dur, err := time.ParseDuration(v); err == nil {
+				st.CPUQuota = dur.Seconds()
 			}
 		case "ActiveEnterTimestamp":
 			if t, err := time.Parse("Mon 2006-01-02 15:04:05 MST", v); err == nil {
@@ -202,4 +223,20 @@ func (s State) Describe() string {
 		return "le process s'est arrêté"
 	}
 	return s.Active + "/" + s.Sub
+}
+
+// SliceLimits fixe les limites d'une tranche utilisateur, tout de suite et
+// pour la suite (fichier écrit par l'appelant).
+func (Runner) SliceLimits(ctx context.Context, slice string, props ...string) error {
+	if out, err := systemctl(ctx, "daemon-reload"); err != nil {
+		return fmt.Errorf("daemon-reload : %v : %s", err, out)
+	}
+	if out, err := systemctl(ctx, "start", slice); err != nil {
+		return fmt.Errorf("start %s : %v : %s", slice, err, out)
+	}
+	args := append([]string{"set-property", "--runtime", slice}, props...)
+	if out, err := systemctl(ctx, args...); err != nil {
+		return fmt.Errorf("set-property %s : %v : %s", slice, err, out)
+	}
+	return nil
 }

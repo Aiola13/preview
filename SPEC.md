@@ -94,6 +94,8 @@ Le daemon est la source de vérité. Son état est stocké dans SQLite, avec un 
 
 **Process.** Chaque preview tourne dans une unité systemd utilisateur temporaire (`systemd-run --user`), avec une limite de mémoire. Les previews survivent ainsi à un redémarrage du daemon, et l'arrêt tue aussi les process enfants. Active `loginctl enable-linger` pour l'utilisateur `dev`.
 
+**Limites CPU.** Chaque unité a aussi une limite CPU (`cpu` dans `preview.yml`, en cœurs : 2 par défaut pour un projet web, 4 pour un build). Toutes les unités des previews, conteneurs de build compris, sont regroupées dans une tranche systemd utilisateur `preview.slice`, limitée ensemble à 6 cœurs sur 8, 24 Go de mémoire et 8192 process (`cpu_total`, `memory_total`, `tasks_total` dans la config du daemon). SSH, WireGuard, le daemon et les agents restent hors de cette tranche : ils répondent même quand toutes les previews saturent leur part.
+
 **Conteneurs.** Les builds `artifact` utilisent Podman sans root. N'ajoute pas l'utilisateur `dev` au groupe `docker` : cela équivaut à un accès root.
 
 **Proxy (mode `domain`).** Caddy écoute sur 80 et 443, uniquement sur `10.77.0.1`. Il lui faut le module DNS du fournisseur pour le certificat `*.dev.TONDOMAINE.com`. Le daemon gère les routes par l'API d'administration de Caddy, sur localhost, et les renvoie toutes à son démarrage.
@@ -113,6 +115,7 @@ run: pnpm dev --host 127.0.0.1 --port $PORT
 health: /
 env_file: .env
 memory: 2G
+cpu: 2
 idle_stop: 2h
 ```
 
@@ -125,6 +128,7 @@ build: cargo build --release
 output:
   - target/release/moncli
 memory: 4G
+cpu: 4
 timeout: 20m
 ```
 
@@ -211,5 +215,6 @@ Arrête-toi à la fin de chaque étape et montre ce qui fonctionne.
 - [ ] Redémarrer le VPS restaure les adresses et les routes.
 - [ ] Supprimer un worktree libère son port, sa route et ses process.
 - [ ] Une preview qui dépasse sa limite de mémoire s'arrête sans gêner les autres.
+- [ ] Une preview qui sature le CPU reste à sa limite, et des previews qui saturent toutes ensemble restent sous la limite commune : SSH, l'interface et une preview au repos répondent sans délai.
 - [ ] Un scan TCP externe de l'IP publique ne montre que SSH.
 - [ ] L'interface et les previews répondent avec WireGuard actif, et ne répondent plus une fois coupé.

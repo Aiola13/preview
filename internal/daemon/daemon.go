@@ -54,6 +54,8 @@ type Daemon struct {
 	activity sync.Map // label -> time.Time, écrit en base toutes les 30 s
 
 	uiPort int // interface web sur 127.0.0.1, publiée sous le label uiLabel
+
+	cpu cpuMeter
 }
 
 const uiLabel = "dev"
@@ -92,6 +94,10 @@ func Run() error {
 		px.Start(ctx)
 		d.pub = px
 	}
+	if err := d.setupSlice(ctx, dc); err != nil {
+		return fmt.Errorf("limites communes (%s) : %w", previewSlice, err)
+	}
+	log.Printf("limites communes des previews : %g cœurs, %s de mémoire, %d process", dc.CPUTotal, dc.MemoryTotal, dc.TasksTotal)
 	go d.flushActivity(ctx)
 	go d.janitor(ctx)
 	d.uiPort = dc.UIPort
@@ -275,6 +281,7 @@ func (d *Daemon) spec(p *store.Preview, cfg *config.Config, unit, what, command 
 	s := runner.Spec{
 		Unit: unit, Desc: fmt.Sprintf("preview %s : %s", p.Label, what),
 		Dir: p.Path, Command: command, Env: d.env(p), Memory: cfg.Memory, LogPath: d.logPath(p),
+		CPU: cfg.CPU, Slice: previewSlice,
 	}
 	if cfg.EnvFile != "" {
 		f, err := pathutil.Within(p.Path, cfg.EnvFile)
@@ -490,6 +497,12 @@ func (d *Daemon) view(ctx context.Context, p *store.Preview) *api.Preview {
 		}
 		if st.MemoryMax > 0 {
 			v.MemoryMax = st.MemoryMax
+		}
+		v.CPULimit = st.CPUQuota
+		if st.CPUNSec >= 0 {
+			if pct := d.cpu.percent(runUnit(p), st.CPUNSec, time.Now()); pct >= 0 {
+				v.CPUPercent = pct
+			}
 		}
 	} else if p.State == "running" {
 		// La preview a démarré correctement puis s'est arrêtée seule.

@@ -299,6 +299,9 @@ func (c *cmd) status(p *api.Preview) {
 	if p.MemoryBytes > 0 {
 		fmt.Fprintf(w, "mémoire\t%s / %s\n", human(p.MemoryBytes), human(p.MemoryMax))
 	}
+	if p.CPULimit > 0 {
+		fmt.Fprintf(w, "cpu\t%s / %g cœurs\n", cpuText(p.CPUPercent), p.CPULimit)
+	}
 	fmt.Fprintf(w, "activité\t%s\n", ago(p.LastActivity))
 	fmt.Fprintf(w, "dossier\t%s\n", p.Path)
 	fmt.Fprintf(w, "unité\t%s\n", p.Unit)
@@ -323,7 +326,7 @@ func (c *cmd) list(ps []*api.Preview) {
 		return
 	}
 	w := tabwriter.NewWriter(c.stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tPROJET\tBRANCHE\tTYPE\tÉTAT\tMÉMOIRE\tACTIVITÉ\tURL")
+	fmt.Fprintln(w, "ID\tPROJET\tBRANCHE\tTYPE\tÉTAT\tMÉMOIRE\tCPU\tACTIVITÉ\tURL")
 	for _, p := range ps {
 		mem := "-"
 		if p.MemoryBytes > 0 {
@@ -333,7 +336,11 @@ func (c *cmd) list(ps []*api.Preview) {
 		if u == "" {
 			u = "-"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.Project, p.Branch, p.Type, p.State, mem, ago(p.LastActivity), u)
+		cpu := "-"
+		if p.CPULimit > 0 {
+			cpu = cpuText(p.CPUPercent)
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.Project, p.Branch, p.Type, p.State, mem, cpu, ago(p.LastActivity), u)
 	}
 	w.Flush()
 }
@@ -452,4 +459,12 @@ func (c *cmd) password(fromStdin bool) int {
 	}
 	fmt.Fprintf(c.stdout, "mot de passe enregistré. Interface : %s\n", url)
 	return 0
+}
+
+// cpuText : 100 % = un cœur.
+func cpuText(pct float64) string {
+	if pct < 0.5 {
+		return "0 %"
+	}
+	return fmt.Sprintf("%.0f %%", pct)
 }

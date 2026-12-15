@@ -46,6 +46,7 @@ type Config struct {
 	HealthTimeout Duration `yaml:"health_timeout"`
 	EnvFile       string   `yaml:"env_file"`
 	Memory        string   `yaml:"memory"`
+	CPU           float64  `yaml:"cpu"` // cœurs, par exemple 2 ou 0.5
 	IdleStop      Duration `yaml:"idle_stop"`
 	Image         string   `yaml:"image"`
 	Build         string   `yaml:"build"`
@@ -57,6 +58,14 @@ var (
 	memoryRe = regexp.MustCompile(`^[1-9][0-9]*[KMGT]?$`)
 	imageRe  = regexp.MustCompile(`^([a-z0-9][a-z0-9.-]*)(:[0-9]+)?/[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(@sha256:[a-f0-9]{64})?$`)
 )
+
+// DefaultCPU : 2 cœurs pour un serveur web, 4 pour une compilation.
+func DefaultCPU(typ string) float64 {
+	if typ == TypeArtifact {
+		return 4
+	}
+	return 2
+}
 
 // QualifiedImage exige un registre explicite : Podman ne doit pas avoir à
 // deviner où chercher une image au nom court.
@@ -100,6 +109,9 @@ func (c *Config) defaults() {
 	c.Memory = strings.ToUpper(strings.TrimSpace(c.Memory))
 	if c.Memory == "" {
 		c.Memory = "1G"
+	}
+	if c.CPU == 0 {
+		c.CPU = DefaultCPU(c.Type)
 	}
 	if c.Health == "" {
 		c.Health = "/"
@@ -145,6 +157,9 @@ func (c *Config) validate() error {
 	if !memoryRe.MatchString(c.Memory) {
 		errs = append(errs, fmt.Sprintf("memory invalide %q (exemples : 512M, 2G)", c.Memory))
 	}
+	if c.CPU < 0.1 || c.CPU > 64 {
+		errs = append(errs, fmt.Sprintf("cpu invalide %g : nombre de cœurs entre 0.1 et 64 (exemples : 0.5, 2)", c.CPU))
+	}
 	if c.EnvFile != "" && filepath.IsAbs(c.EnvFile) {
 		errs = append(errs, "env_file doit être un chemin relatif au projet")
 	}
@@ -170,6 +185,7 @@ build: go build -o bin/%s .
 output:
   - bin/%s
 memory: 4G
+cpu: 4                # cœurs pour la compilation
 timeout: 20m
 `, name, name, name)
 	}
@@ -182,6 +198,7 @@ run: pnpm dev --host 127.0.0.1 --port $PORT
 health: /
 # env_file: .env
 memory: 2G
+cpu: 2                # cœurs
 idle_stop: 2h
 `, name)
 }

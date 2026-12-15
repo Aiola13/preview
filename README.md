@@ -115,3 +115,20 @@ Une fois par jour, il retire les images Podman sans étiquette.
 
 Voir [integrations/](integrations/README.md) : commande `/preview` pour Claude
 Code, bloc `AGENTS.md`, T3 Code et hook de fin de tour facultatif.
+
+## Limites CPU et mémoire
+
+Chaque preview a ses limites, dans `preview.yml` : `memory` (1G par défaut)
+et `cpu` en cœurs (2 pour un projet web, 4 pour un build ; `0.5` accepté).
+Toutes les previews, builds compris, partagent en plus la tranche systemd
+`preview.slice`, écrite par le daemon à son démarrage dans
+`~/.config/systemd/user/`. Ses limites viennent de la config du daemon :
+
+    cpu_total: 6          # cœurs, par défaut le nombre de cœurs moins 2
+    memory_total: 24G
+    tasks_total: 8192
+
+SSH, WireGuard, le daemon et les agents restent hors de cette tranche.
+`preview status`, `preview ls` et l'interface affichent l'usage CPU
+(100 % = un cœur). Une preview lancée avant ce changement entre dans la
+tranche à son prochain `preview reload`.

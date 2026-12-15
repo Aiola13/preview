@@ -29,6 +29,8 @@ type Preview struct {
 	Unit         string    `json:"unit"`
 	MemoryBytes  int64     `json:"memory_bytes,omitempty"`
 	MemoryMax    int64     `json:"memory_max,omitempty"`
+	CPUPercent   float64   `json:"cpu_percent,omitempty"` // 100 = un cœur, sur la dernière minute au plus
+	CPULimit     float64   `json:"cpu_limit,omitempty"`   // cœurs
 	LastActivity time.Time `json:"last_activity"`
 	LastError    string    `json:"last_error,omitempty"`
 	Builds       []*Build  `json:"builds,omitempty"`

@@ -64,3 +64,22 @@ func TestQualifiedImage(t *testing.T) {
 		}
 	}
 }
+
+func TestCPU(t *testing.T) {
+	c, err := Parse([]byte("name: a\ntype: web\nrun: x\n"))
+	if err != nil || c.CPU != 2 {
+		t.Fatalf("web par défaut : %v %v", c, err)
+	}
+	c, err = Parse([]byte("name: a\ntype: artifact\nimage: docker.io/library/rust:1\nbuild: x\noutput: [a]\n"))
+	if err != nil || c.CPU != 4 {
+		t.Fatalf("artifact par défaut : %v %v", c, err)
+	}
+	if c, err := Parse([]byte("name: a\ntype: web\nrun: x\ncpu: 0.5\n")); err != nil || c.CPU != 0.5 {
+		t.Fatalf("0.5 : %v %v", c, err)
+	}
+	for _, bad := range []string{"cpu: -1", "cpu: 0.01", "cpu: 100", "cpu: deux"} {
+		if _, err := Parse([]byte("name: a\ntype: web\nrun: x\n" + bad + "\n")); err == nil {
+			t.Errorf("%s accepté", bad)
+		}
+	}
+}

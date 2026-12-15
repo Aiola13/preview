@@ -353,6 +353,10 @@ base_domain: ${WG_NET//./-}-1.nip.io
 addressing: host              # port si le réseau refuse nip.io : http://$WG_NET.1:<port>
 allow_net: $WG_NET.0/24
 ui_port: 4000
+# Limites communes à toutes les previews (le reste sert à SSH, au daemon, aux agents)
+# cpu_total: 6                # cœurs ; par défaut, cœurs de la machine moins 2
+# memory_total: 24G
+# tasks_total: 8192
 EOF
   echo "$cfg écrit"
 }

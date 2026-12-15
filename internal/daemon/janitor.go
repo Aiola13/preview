@@ -32,6 +32,7 @@ func (d *Daemon) janitor(ctx context.Context) {
 		}
 		d.collectGone(ctx)
 		d.stopIdle(ctx)
+		d.sampleCPU(ctx)
 		if time.Since(lastPrune) > pruneEvery {
 			lastPrune = time.Now()
 			d.pruneImages()
@@ -130,5 +131,19 @@ func (d *Daemon) pruneImages() {
 	cmd.Dir = d.cacheDir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		log.Printf("podman image prune : %v : %s", err, out)
+	}
+}
+
+// sampleCPU relève le temps CPU des previews web en marche, pour que
+// `preview ls` affiche un pourcentage même au premier appel.
+func (d *Daemon) sampleCPU(ctx context.Context) {
+	list, err := d.store.List()
+	if err != nil {
+		return
+	}
+	for _, p := range list {
+		if p.Type == config.TypeWeb && p.State == "running" {
+			d.view(ctx, p)
+		}
 	}
 }

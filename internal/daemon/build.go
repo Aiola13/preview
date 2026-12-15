@@ -151,7 +151,7 @@ func (d *Daemon) build(ctx context.Context, p *store.Preview, cfg *config.Config
 	d.logLine(p, "build : %s (image %s, commit %s)", cfg.Build, cfg.Image, b.Commit)
 	err = d.run.RunWait(ctx, runner.Spec{
 		Unit: buildUnit(p), Desc: "preview " + p.Label + " : build", Dir: p.Path, Argv: argv,
-		Memory: cfg.Memory, LogPath: d.logPath(p), Timeout: cfg.Timeout.Duration,
+		Memory: cfg.Memory, CPU: cfg.CPU, Slice: previewSlice, LogPath: d.logPath(p), Timeout: cfg.Timeout.Duration,
 	})
 	if err != nil {
 		d.removeContainer(p)
