@@ -82,3 +82,16 @@ Configuration du daemon : `~/.config/preview/config.yml`.
 - Les adresses sont en `http://` : le navigateur désactive les fonctions
   réservées au HTTPS. Pour les tester : `ssh -N -L 4101:localhost:4101 vps`,
   puis `http://localhost:4101`.
+
+## Interface web
+
+- Adresse : `http://dev.10-77-0-1.nip.io` (servie sur `127.0.0.1:4000`,
+  `ui_port` dans la config du daemon, publiée par le proxy).
+- Mot de passe : `preview password` (empreinte bcrypt dans
+  `~/.config/preview/ui-password`, relue à chaque connexion).
+- Jeton de session gardé en mémoire par la page et envoyé dans
+  `Authorization` : aucun cookie. Recharger la page demande de se reconnecter.
+- Host et Origin vérifiés strictement, port compris. Toute requête autre que
+  GET doit porter l'Origin de l'interface.
+- Actions possibles : relancer, arrêter (port et adresse restent réservés),
+  télécharger un fichier de build par un lien à usage unique valable 60 s.

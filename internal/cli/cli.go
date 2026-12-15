@@ -20,9 +20,13 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/term"
+
 	"preview/internal/api"
 	"preview/internal/config"
 	"preview/internal/daemon"
+	"preview/internal/daemonconf"
 	"preview/internal/names"
 )
 
@@ -36,6 +40,7 @@ const usage = `preview : environnements de test pour agents IA
   preview ls                          toutes les previews
   preview down                        arrête, libère le port et la route
   preview gc                          nettoie les previews dont le worktree a disparu
+  preview password [--stdin]          choisit le mot de passe de l'interface web
   preview daemon                      lance le daemon (service systemd)
 
 --json est disponible partout. Le code de sortie est non nul en cas d'échec,
@@ -98,6 +103,12 @@ func Main(args []string) int {
 		}
 		resp, err := call(name, api.Request{})
 		return c.show(name, resp, err)
+	case "password":
+		stdin := c.fs.Bool("stdin", false, "lire le mot de passe sur l'entrée standard")
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		return c.password(*stdin)
 	case "logs":
 		follow := c.fs.Bool("f", false, "suivre le journal en direct")
 		n := c.fs.Int("n", 100, "nombre de lignes")
@@ -380,4 +391,65 @@ func ago(t time.Time) string {
 		return fmt.Sprintf("il y a %d h", int(d.Hours()))
 	}
 	return fmt.Sprintf("il y a %d j", int(d.Hours()/24))
+}
+
+// password enregistre l'empreinte bcrypt du mot de passe de l'interface.
+// Le daemon la relit à chaque connexion : pas besoin de le redémarrer.
+func (c *cmd) password(fromStdin bool) int {
+	var pw []byte
+	if fromStdin {
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		if err != nil {
+			return c.fail(err, nil)
+		}
+		pw = bytes.TrimRight(data, "\r\n")
+	} else {
+		tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		if err != nil {
+			return c.fail(errors.New("pas de terminal : utilise ssh -t, ou --stdin"), nil)
+		}
+		defer tty.Close()
+		read := func(prompt string) ([]byte, error) {
+			fmt.Fprint(tty, prompt)
+			b, err := term.ReadPassword(int(tty.Fd()))
+			fmt.Fprintln(tty)
+			return b, err
+		}
+		a, err := read("Mot de passe de l'interface : ")
+		if err != nil {
+			return c.fail(err, nil)
+		}
+		b, err := read("Encore une fois : ")
+		if err != nil {
+			return c.fail(err, nil)
+		}
+		if !bytes.Equal(a, b) {
+			return c.fail(errors.New("les deux saisies diffèrent"), nil)
+		}
+		pw = a
+	}
+	if len(pw) < 12 {
+		return c.fail(errors.New("12 caractères au moins"), nil)
+	}
+	hash, err := bcrypt.GenerateFromPassword(pw, 12)
+	if err != nil {
+		return c.fail(err, nil)
+	}
+	path := daemonconf.PasswordPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return c.fail(err, nil)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(hash, '\n'), 0o600); err != nil {
+		return c.fail(err, nil)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return c.fail(err, nil)
+	}
+	url := ""
+	if dc, err := daemonconf.Load(); err == nil {
+		url = dc.UIURL()
+	}
+	fmt.Fprintf(c.stdout, "mot de passe enregistré. Interface : %s\n", url)
+	return 0
 }

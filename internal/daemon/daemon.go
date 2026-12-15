@@ -52,7 +52,11 @@ type Daemon struct {
 	locks   map[string]*sync.Mutex // une opération à la fois par worktree
 
 	activity sync.Map // label -> time.Time, écrit en base toutes les 30 s
+
+	uiPort int // interface web sur 127.0.0.1, publiée sous le label uiLabel
 }
+
+const uiLabel = "dev"
 
 // reserved : labels gardés pour le daemon lui-même (interface web).
 var reserved = map[string]bool{"dev": true, "www": true}
@@ -89,6 +93,10 @@ func Run() error {
 		d.pub = px
 	}
 	go d.flushActivity(ctx)
+	d.uiPort = dc.UIPort
+	if err := d.startUI(ctx); err != nil {
+		return fmt.Errorf("interface web : %w", err)
+	}
 	if err := os.MkdirAll(d.buildsDir, 0o700); err != nil {
 		return err
 	}
@@ -418,6 +426,7 @@ func (d *Daemon) restore(ctx context.Context) {
 			routes = append(routes, route(p))
 		}
 	}
+	routes = append(routes, publish.Route{Label: uiLabel, Port: d.uiPort})
 	if err := d.pub.Sync(ctx, routes); err != nil {
 		log.Printf("sync des routes : %v", err)
 	}

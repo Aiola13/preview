@@ -30,6 +30,7 @@ type Config struct {
 	BaseDomain string `yaml:"base_domain"`
 	Addressing string `yaml:"addressing"`
 	AllowNet   string `yaml:"allow_net"` // seules ces adresses peuvent joindre le proxy
+	UIPort     int    `yaml:"ui_port"`   // interface web, sur 127.0.0.1
 }
 
 func Path() string {
@@ -38,6 +39,22 @@ func Path() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".config", "preview", "config.yml")
+}
+
+// PasswordPath : empreinte bcrypt du mot de passe de l'interface, à côté de config.yml.
+func PasswordPath() string { return filepath.Join(filepath.Dir(Path()), "ui-password") }
+
+// UIURL renvoie l'adresse publique de l'interface web.
+func (c *Config) UIURL() string {
+	switch {
+	case c.Mode == ModeLocal:
+		return fmt.Sprintf("http://127.0.0.1:%d", c.UIPort)
+	case c.Addressing == AddrPort:
+		return fmt.Sprintf("http://%s:%d", c.ListenIP, c.UIPort)
+	case c.HTTPPort != 80:
+		return fmt.Sprintf("http://dev.%s:%d", c.BaseDomain, c.HTTPPort)
+	}
+	return "http://dev." + c.BaseDomain
 }
 
 func Load() (*Config, error) {
@@ -75,6 +92,12 @@ func (c *Config) defaults() error {
 	c.BaseDomain = strings.ToLower(strings.TrimSuffix(c.BaseDomain, "."))
 	if c.Addressing == "" {
 		c.Addressing = AddrHost
+	}
+	if c.UIPort == 0 {
+		c.UIPort = 4000
+	}
+	if c.UIPort < 1024 || (c.UIPort >= 4100 && c.UIPort <= 4999) {
+		return fmt.Errorf("ui_port %d : choisis un port au-dessus de 1024, hors de 4100-4999 (previews)", c.UIPort)
 	}
 	if c.AllowNet == "" {
 		c.AllowNet = "10.77.0.0/24"

@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"preview/internal/store"
 )
 
 // tailFile renvoie les n dernières lignes d'un fichier (lit au plus 1 Mo depuis la fin).
@@ -70,6 +72,11 @@ func (d *Daemon) logs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	d.streamLogs(w, r, p, n, r.URL.Query().Get("follow") == "1")
+}
+
+// streamLogs envoie les n dernières lignes, puis la suite en direct si follow.
+func (d *Daemon) streamLogs(w http.ResponseWriter, r *http.Request, p *store.Preview, n int, follow bool) {
 	if n <= 0 {
 		n = 100
 	}
@@ -79,7 +86,7 @@ func (d *Daemon) logs(w http.ResponseWriter, r *http.Request) {
 	for _, l := range lines {
 		io.WriteString(w, l+"\n")
 	}
-	if r.URL.Query().Get("follow") != "1" {
+	if !follow {
 		return
 	}
 	flusher, _ := w.(http.Flusher)
