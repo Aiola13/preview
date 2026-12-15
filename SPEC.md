@@ -1,0 +1,215 @@
+# preview : environnements de test pour agents IA
+
+Outil auto-hébergé, écrit en Go, qui transforme un worktree Git en quelque chose de testable : une URL pour un projet web, un fichier à télécharger pour un projet compilé.
+
+## Contexte
+
+- VPS : Instance Scaleway vierge, aucune production dessus
+- Nom public du VPS : `<nom public du VPS>`
+- Alias SSH : `vps`
+- Distribution : à lire dans `/etc/os-release`
+- Domaine des previews : `AUCUN` pour l'instant (sinon `dev.TONDOMAINE.com`)
+- Fournisseur DNS prévu : Scaleway Domains and DNS
+
+Le nom en `scw.cloud` appartient à Scaleway : impossible d'y créer des enregistrements DNS, donc pas de certificat wildcard. Ne l'utilise que pour SSH.
+
+## Accès privé : WireGuard
+
+L'utilisateur a déjà le client WireGuard sur ses appareils. Pas de Tailscale. C'est la première chose à installer, après validation du plan.
+
+**Serveur**
+
+- Interface `wg0`, adresse `10.77.0.1/24`, port UDP `51820`, service `wg-quick@wg0` actif au démarrage.
+- Pas de routage IP ni de NAT : le VPN sert seulement à joindre le VPS.
+- Ouvre `51820/udp` dans le pare-feu local s'il est actif. S'il faut aussi l'ouvrir dans le groupe de sécurité Scaleway, dis-le à l'utilisateur : ce réglage se fait dans la console.
+
+**Appareils**
+
+- Demande la liste des appareils (par exemple `pc` et `telephone`). Un fichier `.conf` et une paire de clés par appareil, jamais partagés.
+- Les fichiers vont dans `~/wireguard-clients/`, en mode 600, dans le dossier de l'utilisateur SSH.
+
+```ini
+[Interface]
+PrivateKey = <clé privée de l'appareil>
+Address = 10.77.0.2/32
+
+[Peer]
+PublicKey = <clé publique du serveur>
+PresharedKey = <clé partagée>
+Endpoint = <nom public du VPS>:51820
+AllowedIPs = 10.77.0.1/32
+PersistentKeepalive = 25
+```
+
+`AllowedIPs` reste limité à `10.77.0.1/32` : le trafic Internet normal de l'appareil ne passe pas par le VPS.
+
+**Remise des fichiers**
+
+- N'affiche jamais le contenu d'un `.conf`, une clé privée ou un QR code dans la conversation.
+- Donne à l'utilisateur les commandes à lancer lui-même sur son ordinateur :
+  - `scp vps:wireguard-clients/pc.conf .`
+  - `ssh vps "qrencode -t ansiutf8 < wireguard-clients/telephone.conf"` pour le téléphone
+- Attends qu'il confirme la connexion, vérifie avec `sudo wg show` qu'un échange récent apparaît, puis propose de supprimer les `.conf` du VPS.
+
+**Ajout et retrait** : le script d'installation sait ajouter un appareil et en retirer un (téléphone perdu) sans couper les autres.
+
+## Deux modes d'adresses
+
+- **Mode `wireguard`, par défaut** : aucun domaine requis. Le daemon contient un petit reverse proxy HTTP, WebSocket compris, qui écoute sur `10.77.0.1:80`. Les sous-domaines passent par nip.io, un DNS public qui renvoie l'IP contenue dans le nom : `monapp-login.10-77-0-1.nip.io` donne `10.77.0.1`. Caddy n'est pas installé.
+- **Mode `domain`** : une fois un domaine configuré, sous-domaines `*.dev.TONDOMAINE.com` en HTTPS, servis par Caddy.
+
+Le mode se choisit dans la configuration du daemon. Le code qui publie une adresse passe par une interface Go unique, pour changer de mode sans toucher au reste. `PREVIEW_URL` contient toujours l'adresse complète.
+
+Points à traiter en mode `wireguard` :
+
+- Le service doit pouvoir écouter sur le port 80 sans root (`AmbientCapabilities=CAP_NET_BIND_SERVICE`) et démarrer après `wg-quick@wg0`.
+- Certaines box bloquent les noms publics qui pointent vers une IP privée. Teste la résolution depuis l'appareil de l'utilisateur. Si elle échoue, publie chaque preview sur `http://10.77.0.1:<port>`.
+- Les adresses sont en `http://`. Le trafic est chiffré par WireGuard, mais le navigateur désactive les fonctions réservées au HTTPS (service workers, caméra, presse-papiers). Pour les tester : `ssh -N -L 4101:localhost:4101 vps`, puis `http://localhost:4101`.
+- Les serveurs de dev comme Vite refusent les hôtes inconnus : autorise le nom de la preview.
+
+## Règles de travail
+
+1. Commence par un état des lieux du VPS en lecture seule : distribution, CPU, RAM, disque, ports ouverts, services déjà installés, pare-feu. Présente le résultat et le plan avant toute modification.
+2. Ne ferme jamais l'accès SSH public tant que l'accès par WireGuard n'a pas été testé depuis une deuxième session.
+3. Demande confirmation avant de modifier le pare-feu, la configuration SSH ou un service existant.
+4. Si les ports 80 ou 443 sont déjà utilisés (Dokploy, Traefik, nginx), arrête-toi et signale-le.
+5. N'écris aucun secret dans le dépôt. En mode `domain`, le jeton DNS va dans un fichier d'environnement lisible uniquement par Caddy.
+6. Tu travailles probablement directement sur le VPS, par une session SSH. Teste tout sur `localhost` avant d'exposer quoi que ce soit. Un commit par étape.
+7. Regroupe ce qui demande `sudo` dans le script d'installation, et montre-le avant de le lancer. Le reste tourne avec l'utilisateur `dev`.
+
+## Hors périmètre
+
+- Discuter avec les agents ou relire les diffs : T3 Code ou Herdr.
+- Déployer en production : Dokploy, sur un autre serveur.
+- Détecter automatiquement toutes les stacks : c'est `preview.yml` qui décrit le projet.
+
+## Architecture
+
+Un seul binaire, `preview`, avec deux rôles :
+
+- `preview daemon` : service systemd, lancé par un utilisateur `dev` sans sudo.
+- `preview <commande>` : CLI qui parle au daemon par socket Unix.
+
+Le daemon est la source de vérité. Son état est stocké dans SQLite, avec un pilote sans cgo pour garder un binaire statique.
+
+**Process.** Chaque preview tourne dans une unité systemd utilisateur temporaire (`systemd-run --user`), avec une limite de mémoire. Les previews survivent ainsi à un redémarrage du daemon, et l'arrêt tue aussi les process enfants. Active `loginctl enable-linger` pour l'utilisateur `dev`.
+
+**Conteneurs.** Les builds `artifact` utilisent Podman sans root. N'ajoute pas l'utilisateur `dev` au groupe `docker` : cela équivaut à un accès root.
+
+**Proxy (mode `domain`).** Caddy écoute sur 80 et 443, uniquement sur `10.77.0.1`. Il lui faut le module DNS du fournisseur pour le certificat `*.dev.TONDOMAINE.com`. Le daemon gère les routes par l'API d'administration de Caddy, sur localhost, et les renvoie toutes à son démarrage.
+
+**DNS (mode `domain`).** `dev.TONDOMAINE.com` et `*.dev.TONDOMAINE.com` pointent vers `10.77.0.1`, une fois pour toutes.
+
+## Le fichier preview.yml
+
+À la racine de chaque projet. L'agent l'écrit s'il n'existe pas.
+
+```yaml
+# Projet web
+name: monapp
+type: web
+setup: pnpm install
+run: pnpm dev --host 127.0.0.1 --port $PORT
+health: /
+env_file: .env
+memory: 2G
+idle_stop: 2h
+```
+
+```yaml
+# Projet compilé
+name: moncli
+type: artifact
+image: docker.io/library/rust:1
+build: cargo build --release
+output:
+  - target/release/moncli
+memory: 4G
+timeout: 20m
+```
+
+Variables fournies aux commandes : `PORT`, `PREVIEW_URL`, `PREVIEW_HOST`, `PREVIEW_ID`.
+
+`PREVIEW_ID` est unique par worktree. Les projets peuvent s'en servir pour nommer leur base de données et éviter que deux branches partagent les mêmes tables.
+
+## Commandes
+
+| Commande | Effet |
+|---|---|
+| `preview init` | Crée un `preview.yml` à compléter |
+| `preview up` | Installe, lance ou compile, puis affiche l'URL |
+| `preview reload` | Relance le serveur ou recompile, sans refaire `setup` sauf avec `--setup` |
+| `preview status` | État de la preview courante |
+| `preview logs [-f]` | Logs de la preview courante |
+| `preview ls` | Toutes les previews |
+| `preview down` | Arrête et libère le port et la route |
+| `preview gc` | Nettoie les previews dont le worktree a disparu |
+
+Règles communes :
+
+- La preview est déduite du dossier courant.
+- `--json` est disponible partout.
+- Le code de sortie est différent de zéro en cas d'échec, avec les dernières lignes de log sur stderr, pour que l'agent puisse corriger seul.
+- `up` et `reload` attendent le résultat : réponse HTTP sur `health` pour `web`, fin de compilation pour `artifact`.
+
+## Adresses
+
+| | Mode `wireguard` | Mode `domain` |
+|---|---|---|
+| Interface | `http://dev.10-77-0-1.nip.io` | `https://dev.TONDOMAINE.com` |
+| Preview web | `http://<projet>-<branche>.10-77-0-1.nip.io` | `https://<projet>-<branche>.dev.TONDOMAINE.com` |
+
+Builds : depuis l'interface, avec la date, le commit et la taille
+
+Nettoie les noms pour obtenir un label DNS valide de 63 caractères au plus, avec un suffixe court en cas de collision. L'adresse et le port d'un worktree restent stables d'un redémarrage à l'autre.
+
+## Interface web
+
+Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée dans le binaire. Pas de framework JavaScript.
+
+- Liste par projet : branche, type, état, mémoire, dernière activité, lien.
+- Détail : logs en direct, boutons relancer et arrêter, builds à télécharger.
+- Utilisable sur téléphone.
+
+## Sécurité
+
+- Rien n'écoute sur l'IP publique, sauf SSH et WireGuard. Le groupe de sécurité Scaleway bloque aussi les autres ports entrants. Vérifie-le depuis l'extérieur du VPS.
+- Les previews écoutent sur `127.0.0.1` uniquement.
+- L'interface demande un mot de passe, même derrière WireGuard.
+- Les previews partagent le site de l'interface (sous-domaine ou autre port) et exécutent du code écrit par des agents. Une page de preview ne doit pas pouvoir piloter l'interface : vérification stricte de l'en-tête `Origin`, port compris, sur toute action. Les cookies ne sont pas isolés par port : n'utilise pas de cookie de session, mais un jeton gardé en mémoire par la page et envoyé dans un en-tête.
+- L'interface n'accepte aucune commande libre : seulement les actions prévues, sur des previews connues.
+- `output` ne peut pas désigner un fichier hors du worktree, y compris par lien symbolique.
+- Aucun secret de production sur ce VPS.
+
+## Intégration avec les agents
+
+- **Claude Code** : une commande personnalisée `/preview` qui lance `preview reload`, lit l'erreur en cas d'échec, corrige et recommence, trois fois au maximum.
+- **Autres agents** : un bloc à coller dans `AGENTS.md`, qui explique `preview up`, `preview reload` et `preview logs`.
+- **T3 Code** : `preview up` comme script lancé à la création d'un worktree.
+- **Optionnel** : un hook de fin de tour qui relance la compilation des projets `artifact`.
+
+## Étapes
+
+0. WireGuard : installation, fichiers `.conf`, connexion vérifiée depuis l'appareil de l'utilisateur.
+1. CLI, daemon et type `web` en local, sans publication : URL sur `localhost`.
+2. Type `artifact` avec Podman.
+3. Publication en mode `wireguard`.
+4. Interface web.
+5. Script d'installation du VPS, relançable sans casse.
+6. `/preview`, bloc `AGENTS.md`, nettoyage automatique et arrêt des previews inactives.
+7. Plus tard, quand un domaine existe : mode `domain` avec Caddy.
+
+Arrête-toi à la fin de chaque étape et montre ce qui fonctionne.
+
+## Critères d'acceptation
+
+- [ ] Deux branches du même projet web tournent en même temps sur deux adresses.
+- [ ] Le hot reload fonctionne à travers l'adresse publiée, WebSocket compris, sur un projet Vite.
+- [ ] Un projet Rust et un projet Go se compilent et se téléchargent depuis un téléphone.
+- [ ] Une erreur de compilation renvoie un code non nul et un log exploitable.
+- [ ] Redémarrer le daemon n'arrête pas les previews.
+- [ ] Redémarrer le VPS restaure les adresses et les routes.
+- [ ] Supprimer un worktree libère son port, sa route et ses process.
+- [ ] Une preview qui dépasse sa limite de mémoire s'arrête sans gêner les autres.
+- [ ] Un scan TCP externe de l'IP publique ne montre que SSH.
+- [ ] L'interface et les previews répondent avec WireGuard actif, et ne répondent plus une fois coupé.
