@@ -150,6 +150,7 @@ Variables fournies aux commandes : `PORT`, `PREVIEW_URL`, `PREVIEW_HOST`, `PREVI
 | `preview gc` | Nettoie les previews dont le worktree a disparu |
 | `preview check [--path /x]` | Ouvre la preview web dans Chromium (ordinateur et mobile) : deux captures, erreurs console et réseau |
 | `preview clean [--apply]` | Liste les vieux builds, images, caches et worktrees fusionnés à supprimer ; ne supprime qu'avec `--apply` |
+| `preview share [--for 24h]` / `preview unshare` | Partage public, figé, avec mot de passe et expiration (en cours d'écriture) |
 
 Règles communes :
 
@@ -180,6 +181,18 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - Chaque clic donne un retour immédiat. Seule la suppression demande confirmation ; elle fait comme `preview down` et ne touche pas au worktree.
 - La copie marche en http. Les captures se chargent avec le jeton, jamais par une URL publique.
 - `tests/ui/ui.mjs` teste chaque état dans Chromium, ordinateur et mobile, avec une API simulée.
+
+## Partage public
+
+`preview share` ouvre une version figée d'une preview à des personnes hors du VPN, pour une durée limitée et derrière un mot de passe. `preview unshare` coupe l'accès.
+
+**Tunnel.** Un Quick Tunnel `cloudflared` par partage : une adresse `https://<mots>.trycloudflare.com`, sans compte. Le tunnel se connecte vers Cloudflare : aucun port public n'est ouvert sur le VPS. Le code passe par une interface Go unique (`internal/tunnel`), pour passer plus tard à un tunnel nommé sur un domaine à soi.
+
+- Le tunnel ne vise qu'une adresse `http://127.0.0.1:<port>` : la passerelle du partage, jamais l'interface, le daemon ou une autre preview.
+- Chaque tunnel tourne dans sa propre unité systemd, dans `preview.slice`, avec `RuntimeMaxSec` : systemd le coupe à l'expiration même si le daemon est arrêté.
+- cloudflared vient du dépôt apt de Cloudflare (clé vérifiée par son empreinte), sans service global ni mise à jour automatique.
+- Cloudflare met de une à plusieurs minutes à publier un nouveau nom, et parfois ne le publie pas. Le lien n'est donné qu'une fois joignable : demandé trop tôt, un DNS garderait en cache « nom inconnu ». Quick Tunnel n'a pas de garantie de disponibilité, et son adresse change à chaque lancement.
+- Cloudflare chiffre jusqu'à ses serveurs puis déchiffre : il voit le trafic des partages.
 
 ## Sécurité
 

@@ -11,6 +11,7 @@
 #   sudo deploy/install.sh config            config du daemon par défaut, si absente
 #   sudo deploy/install.sh daemon            linger pour dev et service systemd preview
 #   sudo deploy/install.sh playwright        Chromium (paquet Debian) et Playwright pour preview check
+#   sudo deploy/install.sh cloudflared       cloudflared (dépôt apt de Cloudflare) pour preview share
 #   sudo deploy/install.sh harden            coupe LLMNR et mDNS de systemd-resolved
 #   sudo deploy/install.sh check             vérifie l'installation, sans rien modifier
 #   sudo deploy/install.sh wg-add <nom>      ajoute un appareil, écrit ~/wireguard-clients/<nom>.conf
@@ -388,6 +389,40 @@ cmd_playwright() {
   echo "Playwright $(as_dev sh -c "cd '$dir' && node -p 'require(\"playwright-core/package.json\").version'"), $(chromium-headless-shell --version 2>/dev/null || echo 'chromium ?')"
 }
 
+# cloudflared vient du dépôt apt de Cloudflare : les mises à jour de sécurité
+# passent par apt. La clé est vérifiée par son empreinte avant d'être installée.
+# Aucun service n'est installé : preview lance un tunnel par partage, qui se
+# connecte vers l'extérieur. Aucun port n'est ouvert.
+CF_KEY_URL=https://pkg.cloudflare.com/cloudflare-main.gpg
+CF_KEY_FPR=CC94B39C77AE7342A68B89628A682D308D4E5E73
+CF_KEYRING=/usr/share/keyrings/cloudflare-main.gpg
+CF_SOURCES=/etc/apt/sources.list.d/cloudflared.sources
+cmd_cloudflared() {
+  local tmp gh fpr
+  if [ ! -s "$CF_KEYRING" ]; then
+    tmp=$(mktemp -d)
+    gh="$tmp/gnupg"; install -d -m 700 "$gh"
+    curl -fsSL --proto '=https' "$CF_KEY_URL" -o "$tmp/key"
+    fpr=$(GNUPGHOME="$gh" gpg --batch --with-colons --show-keys "$tmp/key" | awk -F: '$1=="fpr"{print $10; exit}')
+    if [ "$fpr" != "$CF_KEY_FPR" ]; then rm -rf "$tmp"; die "empreinte de la clé Cloudflare inattendue : $fpr"; fi
+    GNUPGHOME="$gh" gpg --batch --dearmor < "$tmp/key" > "$tmp/keyring" 2>/dev/null || cp "$tmp/key" "$tmp/keyring"
+    install -m 644 "$tmp/keyring" "$CF_KEYRING"
+    rm -rf "$tmp"
+    echo "clé Cloudflare installée ($CF_KEY_FPR)"
+  fi
+  tmp=$(mktemp)
+  printf 'Types: deb\nURIs: https://pkg.cloudflare.com/cloudflared\nSuites: any\nComponents: main\nSigned-By: %s\n' "$CF_KEYRING" > "$tmp"
+  if ! cmp -s "$tmp" "$CF_SOURCES"; then install -m 644 "$tmp" "$CF_SOURCES"; echo "dépôt ajouté : $CF_SOURCES"; fi
+  rm -f "$tmp"
+  if ! dpkg -s cloudflared >/dev/null 2>&1; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends cloudflared
+  fi
+  # Un Quick Tunnel refuse de démarrer si une config globale existe ; preview n'en veut pas.
+  [ ! -e /etc/cloudflared/config.yml ] || echo "attention : /etc/cloudflared/config.yml existe, les Quick Tunnels le refuseront"
+  echo "$(cloudflared --version 2>/dev/null | head -1)"
+}
+
 # harden coupe LLMNR et mDNS : systemd-resolved les écoute sur toutes les
 # interfaces, IP publique comprise (port 5355).
 cmd_harden() {
@@ -439,6 +474,12 @@ cmd_check() {
   if [ -z "$public" ]; then ok "rien d'autre que SSH (22/tcp) et WireGuard ($WG_PORT/udp) sur les IP publiques"
   else ko "écoute aussi sur les IP publiques : $(echo "$public" | tr '\n' ' ')"; fi
 
+  echo "Partage"
+  command -v cloudflared >/dev/null && ok "$(cloudflared --version 2>/dev/null | head -1)" || ko "cloudflared absent : lance cloudflared"
+  systemctl list-unit-files cloudflared.service >/dev/null 2>&1 && systemctl is-enabled --quiet cloudflared 2>/dev/null &&
+    ko "un service cloudflared global est actif : preview lance ses propres tunnels" || ok "aucun tunnel global : un tunnel par partage"
+  [ ! -e /etc/cloudflared/config.yml ] && ok "pas de /etc/cloudflared/config.yml" || ko "/etc/cloudflared/config.yml existe : les Quick Tunnels le refusent"
+
   echo "Daemon"
   local code
   code=$(curl -s -o /dev/null -w '%{http_code}' -m 3 -H "Host: 127.0.0.1:4000" http://127.0.0.1:4000/ || true)
@@ -460,6 +501,7 @@ cmd_all() {
   echo "== Config";  cmd_config
   echo "== Service"; cmd_daemon
   echo "== Playwright"; cmd_playwright
+  echo "== cloudflared"; cmd_cloudflared
   if [ $harden = 1 ]; then echo "== LLMNR"; cmd_harden; fi
   echo "== Vérification"; cmd_check
 }
@@ -471,6 +513,7 @@ case "${1:-}" in
   config)    cmd_config ;;
   harden)    cmd_harden ;;
   playwright) cmd_playwright ;;
+  cloudflared) cmd_cloudflared ;;
   check)     cmd_check ;;
   daemon)    cmd_daemon ;;
   podman)    cmd_podman ;;
@@ -478,5 +521,5 @@ case "${1:-}" in
   wg-add)    cmd_wg_add "${2:-}" ;;
   wg-remove) cmd_wg_remove "${2:-}" ;;
   wg-list)   cmd_wg_list ;;
-  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
