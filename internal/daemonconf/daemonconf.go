@@ -39,7 +39,19 @@ type Config struct {
 	CPUTotal    float64 `yaml:"cpu_total"`    // cœurs
 	MemoryTotal string  `yaml:"memory_total"` // par exemple 24G
 	TasksTotal  int     `yaml:"tasks_total"`  // process et threads
+
+	// Nettoyage quotidien : report (simulation, journal seulement), on, off.
+	Cleanup              string `yaml:"cleanup"`
+	CleanupBuildsDays    int    `yaml:"cleanup_builds_days"`    // builds plus vieux, sauf le dernier réussi
+	CleanupImagesDays    int    `yaml:"cleanup_images_days"`    // images inutilisées depuis
+	CleanupWorktreesDays int    `yaml:"cleanup_worktrees_days"` // worktrees fusionnés et propres, intouchés depuis
 }
+
+const (
+	CleanupReport = "report"
+	CleanupOn     = "on"
+	CleanupOff    = "off"
+)
 
 func Path() string {
 	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
@@ -129,6 +141,24 @@ func (c *Config) defaults() error {
 	}
 	if c.TasksTotal < 256 {
 		return fmt.Errorf("tasks_total %d : 256 au moins", c.TasksTotal)
+	}
+	if c.Cleanup == "" {
+		c.Cleanup = CleanupReport
+	}
+	if c.Cleanup != CleanupReport && c.Cleanup != CleanupOn && c.Cleanup != CleanupOff {
+		return fmt.Errorf("cleanup inconnu %q (report, on ou off)", c.Cleanup)
+	}
+	for _, d := range []struct {
+		v    *int
+		def  int
+		name string
+	}{{&c.CleanupBuildsDays, 14, "cleanup_builds_days"}, {&c.CleanupImagesDays, 30, "cleanup_images_days"}, {&c.CleanupWorktreesDays, 7, "cleanup_worktrees_days"}} {
+		if *d.v == 0 {
+			*d.v = d.def
+		}
+		if *d.v < 1 {
+			return fmt.Errorf("%s %d : 1 jour au moins", d.name, *d.v)
+		}
 	}
 	switch c.Mode {
 	case ModeLocal, ModeWireGuard:

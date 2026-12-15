@@ -40,6 +40,7 @@ const usage = `preview : environnements de test pour agents IA
   preview ls                          toutes les previews
   preview down                        arrête, libère le port et la route
   preview gc                          nettoie les previews dont le worktree a disparu
+  preview clean [--apply] [--grace 7] vieux builds, images, worktrees fusionnés : simulation sans --apply
   preview password [--stdin]          choisit le mot de passe de l'interface web
   preview daemon                      lance le daemon (service systemd)
 
@@ -102,6 +103,18 @@ func Main(args []string) int {
 			return 2
 		}
 		resp, err := call(name, api.Request{})
+		return c.show(name, resp, err)
+	case "clean":
+		apply := c.fs.Bool("apply", false, "supprimer vraiment (sans : simulation)")
+		grace := c.fs.Int("grace", -1, "délai des worktrees en jours (par défaut : config du daemon)")
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		req := api.Request{Apply: *apply}
+		if *grace >= 0 {
+			req.GraceDays = grace
+		}
+		resp, err := call(name, req)
 		return c.show(name, resp, err)
 	case "password":
 		stdin := c.fs.Bool("stdin", false, "lire le mot de passe sur l'entrée standard")
@@ -277,6 +290,11 @@ func (c *cmd) show(name string, resp *api.Response, err error) int {
 		}
 	case "ls":
 		c.list(resp.Previews)
+	case "clean":
+		c.cleanReport(resp.Clean)
+		if !resp.OK {
+			return 1
+		}
 	case "down", "gc":
 		if len(resp.Removed) == 0 {
 			fmt.Fprintln(c.stdout, "rien à nettoyer")
@@ -467,4 +485,40 @@ func cpuText(pct float64) string {
 		return "0 %"
 	}
 	return fmt.Sprintf("%.0f %%", pct)
+}
+
+func (c *cmd) cleanReport(r *api.CleanReport) {
+	if r == nil {
+		return
+	}
+	if !r.Applied {
+		fmt.Fprintln(c.stdout, "Simulation : rien n'est supprimé. Relance avec --apply pour supprimer.")
+	}
+	fmt.Fprintln(c.stdout)
+	w := tabwriter.NewWriter(c.stdout, 0, 0, 2, ' ', 0)
+	if len(r.Remove) == 0 {
+		fmt.Fprintln(w, "Rien à supprimer.")
+	} else {
+		title := "À SUPPRIMER"
+		if r.Applied {
+			title = "SUPPRIMÉ"
+		}
+		fmt.Fprintf(w, "%s\tCIBLE\tTAILLE\tRAISON\n", title)
+		for _, it := range r.Remove {
+			why := it.Reason
+			if it.Error != "" {
+				why = "ÉCHEC : " + it.Error
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", it.Kind, it.Target, human(it.Size), why)
+		}
+		fmt.Fprintf(w, "total\t\t%s\t\n", human(r.Size))
+	}
+	if len(r.Keep) > 0 {
+		fmt.Fprintln(w, "\t\t\t")
+		fmt.Fprintln(w, "GARDÉ\tCIBLE\t\tRAISON")
+		for _, it := range r.Keep {
+			fmt.Fprintf(w, "%s\t%s\t\t%s\n", it.Kind, it.Target, it.Reason)
+		}
+	}
+	w.Flush()
 }

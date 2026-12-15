@@ -13,6 +13,25 @@ type Request struct {
 	Path    string `json:"path"`            // racine du worktree, chemin absolu
 	Setup   bool   `json:"setup,omitempty"` // reload --setup
 	PathEnv string `json:"path_env,omitempty"`
+
+	Apply     bool `json:"apply,omitempty"`      // clean : supprimer vraiment
+	GraceDays *int `json:"grace_days,omitempty"` // clean : délai des worktrees, en jours
+}
+
+// CleanItem : une chose que le nettoyage supprime, ou garde et pourquoi.
+type CleanItem struct {
+	Kind   string `json:"kind"`   // build, image, cache, worktree, check
+	Target string `json:"target"` // chemin ou nom d'image
+	Reason string `json:"reason"`
+	Size   int64  `json:"size"`
+	Error  string `json:"error,omitempty"` // échec de la suppression
+}
+
+type CleanReport struct {
+	Applied bool         `json:"applied"` // false : simulation
+	Remove  []*CleanItem `json:"remove"`
+	Keep    []*CleanItem `json:"keep"` // worktrees gardés, avec la raison
+	Size    int64        `json:"size"` // total de Remove, en octets
 }
 
 type Preview struct {
@@ -55,12 +74,13 @@ type Build struct {
 }
 
 type Response struct {
-	OK       bool       `json:"ok"`
-	Error    string     `json:"error,omitempty"`
-	LogTail  []string   `json:"log_tail,omitempty"`
-	Preview  *Preview   `json:"preview,omitempty"`
-	Previews []*Preview `json:"previews,omitempty"`
-	Removed  []string   `json:"removed,omitempty"`
+	OK       bool         `json:"ok"`
+	Error    string       `json:"error,omitempty"`
+	LogTail  []string     `json:"log_tail,omitempty"`
+	Preview  *Preview     `json:"preview,omitempty"`
+	Previews []*Preview   `json:"previews,omitempty"`
+	Removed  []string     `json:"removed,omitempty"`
+	Clean    *CleanReport `json:"clean,omitempty"`
 }
 
 func runtimeDir() string {

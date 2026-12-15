@@ -132,3 +132,24 @@ SSH, WireGuard, le daemon et les agents restent hors de cette tranche.
 `preview status`, `preview ls` et l'interface affichent l'usage CPU
 (100 % = un cœur). Une preview lancée avant ce changement entre dans la
 tranche à son prochain `preview reload`.
+
+## Nettoyage des builds, images et worktrees
+
+    preview clean                 # simulation : ce qui serait supprimé, et ce qui est gardé et pourquoi
+    preview clean --grace 0       # idem, sans le délai de 7 jours sur les worktrees
+    preview clean --apply         # supprime vraiment
+
+Le daemon le fait aussi chaque jour (10 minutes après son démarrage, puis
+toutes les 24 h), selon sa config :
+
+    cleanup: report               # report : simulation dans le journal ; on : supprime ; off : rien
+    cleanup_builds_days: 14
+    cleanup_images_days: 30
+    cleanup_worktrees_days: 7
+
+Un worktree n'est retiré que si sa branche est fusionnée dans la branche par
+défaut et s'il n'a aucune modification, aucun fichier non suivi, aucun stash
+et aucun verrou (`git worktree lock` pour en protéger un). La suppression
+passe par `git worktree remove` sans `--force` ; la branche reste. Les images
+Podman citées par aucun `preview.yml` connu partent aussi, y compris celles
+téléchargées à la main par `dev`.

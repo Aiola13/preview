@@ -357,6 +357,11 @@ ui_port: 4000
 # cpu_total: 6                # cœurs ; par défaut, cœurs de la machine moins 2
 # memory_total: 24G
 # tasks_total: 8192
+# Nettoyage quotidien : report (simulation, dans le journal), on (supprime), off
+# cleanup: report
+# cleanup_builds_days: 14
+# cleanup_images_days: 30
+# cleanup_worktrees_days: 7
 EOF
   echo "$cfg écrit"
 }

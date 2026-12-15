@@ -61,6 +61,10 @@ CREATE TABLE IF NOT EXISTS builds (
   error       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS builds_path ON builds(path, started_at);
+CREATE TABLE IF NOT EXISTS images (
+  name      TEXT PRIMARY KEY,
+  last_used INTEGER NOT NULL
+);
 `
 
 func Open(path string) (*Store, error) {
@@ -236,5 +240,36 @@ func (s *Store) DeleteBuild(id string) error {
 
 func (s *Store) DeleteBuilds(path string) error {
 	_, err := s.db.Exec(`DELETE FROM builds WHERE path = ?`, path)
+	return err
+}
+
+// UseImage note qu'un build vient de se servir de l'image.
+func (s *Store) UseImage(name string, t time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO images (name, last_used) VALUES (?, ?)
+ON CONFLICT(name) DO UPDATE SET last_used = excluded.last_used`, name, t.Unix())
+	return err
+}
+
+// ImagesUsed renvoie la dernière utilisation connue de chaque image.
+func (s *Store) ImagesUsed() (map[string]time.Time, error) {
+	rows, err := s.db.Query(`SELECT name, last_used FROM images`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var n string
+		var t int64
+		if err := rows.Scan(&n, &t); err != nil {
+			return nil, err
+		}
+		out[n] = time.Unix(t, 0)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ForgetImage(name string) error {
+	_, err := s.db.Exec(`DELETE FROM images WHERE name = ?`, name)
 	return err
 }

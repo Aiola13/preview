@@ -5,25 +5,20 @@ import (
 	"errors"
 	"log"
 	"os"
-	"os/exec"
 	"time"
 
 	"preview/internal/config"
 	"preview/internal/store"
 )
 
-const (
-	janitorEvery = time.Minute
-	pruneEvery   = 24 * time.Hour
-)
+const janitorEvery = time.Minute
 
 // janitor tourne en fond : il supprime les previews dont le worktree a
-// disparu, arrête les previews web inactives depuis idle_stop, et retire une
-// fois par jour les images Podman qui ne servent plus.
+// disparu et arrête les previews web inactives depuis idle_stop. Le reste du
+// nettoyage (builds, images, worktrees fusionnés) est dans cleanup.go.
 func (d *Daemon) janitor(ctx context.Context) {
 	t := time.NewTicker(janitorEvery)
 	defer t.Stop()
-	lastPrune := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -33,10 +28,6 @@ func (d *Daemon) janitor(ctx context.Context) {
 		d.collectGone(ctx)
 		d.stopIdle(ctx)
 		d.sampleCPU(ctx)
-		if time.Since(lastPrune) > pruneEvery {
-			lastPrune = time.Now()
-			d.pruneImages()
-		}
 	}
 }
 
@@ -123,15 +114,6 @@ func (d *Daemon) stopPreview(ctx context.Context, p *store.Preview, reason strin
 	p.LastError = ""
 	d.logLine(p, "%s", reason)
 	return d.store.Save(p)
-}
-
-// pruneImages retire les images Podman sans étiquette (anciennes versions).
-func (d *Daemon) pruneImages() {
-	cmd := exec.Command("podman", "image", "prune", "--force")
-	cmd.Dir = d.cacheDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		log.Printf("podman image prune : %v : %s", err, out)
-	}
 }
 
 // sampleCPU relève le temps CPU des previews web en marche, pour que

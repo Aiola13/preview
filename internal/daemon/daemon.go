@@ -56,6 +56,10 @@ type Daemon struct {
 	uiPort int // interface web sur 127.0.0.1, publiée sous le label uiLabel
 
 	cpu cpuMeter
+
+	conf      *daemonconf.Config
+	checksDir string     // captures de preview check
+	cleanMu   sync.Mutex // un nettoyage à la fois
 }
 
 const uiLabel = "dev"
@@ -83,7 +87,8 @@ func Run() error {
 		return err
 	}
 	d := &Daemon{store: st, logDir: logDir, locks: map[string]*sync.Mutex{},
-		buildsDir: filepath.Join(stateDir, "builds"), cacheDir: cacheDir()}
+		buildsDir: filepath.Join(stateDir, "builds"), cacheDir: cacheDir(),
+		checksDir: filepath.Join(stateDir, "checks"), conf: dc}
 	switch dc.Mode {
 	case daemonconf.ModeLocal:
 		d.pub = publish.Local{}
@@ -100,6 +105,8 @@ func Run() error {
 	log.Printf("limites communes des previews : %g cœurs, %s de mémoire, %d process", dc.CPUTotal, dc.MemoryTotal, dc.TasksTotal)
 	go d.flushActivity(ctx)
 	go d.janitor(ctx)
+	go d.cleanLoop(ctx)
+	log.Printf("nettoyage quotidien : %s (builds %d j, images %d j, worktrees %d j)", dc.Cleanup, dc.CleanupBuildsDays, dc.CleanupImagesDays, dc.CleanupWorktreesDays)
 	d.uiPort = dc.UIPort
 	if err := d.startUI(ctx); err != nil {
 		return fmt.Errorf("interface web : %w", err)
@@ -522,6 +529,7 @@ func (d *Daemon) routes() http.Handler {
 	mux.HandleFunc("POST /status", d.handle(d.status))
 	mux.HandleFunc("POST /ls", d.handle(d.ls))
 	mux.HandleFunc("POST /gc", d.handle(d.gc))
+	mux.HandleFunc("POST /clean", d.handle(d.clean))
 	mux.HandleFunc("GET /logs", d.logs)
 	return mux
 }

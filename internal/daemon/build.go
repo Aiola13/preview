@@ -149,6 +149,7 @@ func (d *Daemon) build(ctx context.Context, p *store.Preview, cfg *config.Config
 		return finish(err)
 	}
 	d.logLine(p, "build : %s (image %s, commit %s)", cfg.Build, cfg.Image, b.Commit)
+	_ = d.store.UseImage(cfg.Image, time.Now())
 	err = d.run.RunWait(ctx, runner.Spec{
 		Unit: buildUnit(p), Desc: "preview " + p.Label + " : build", Dir: p.Path, Argv: argv,
 		Memory: cfg.Memory, CPU: cfg.CPU, Slice: previewSlice, LogPath: d.logPath(p), Timeout: cfg.Timeout.Duration,
