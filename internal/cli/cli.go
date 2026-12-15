@@ -1,0 +1,364 @@
+// Package cli est la commande `preview`. Elle parle au daemon par socket Unix.
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"preview/internal/api"
+	"preview/internal/config"
+	"preview/internal/daemon"
+	"preview/internal/names"
+)
+
+const usage = `preview : environnements de test pour agents IA
+
+  preview init [--type web|artifact]  crée un preview.yml à compléter
+  preview up                          installe, lance ou compile, puis affiche l'URL
+  preview reload [--setup]            relance ou recompile, sans refaire setup sauf avec --setup
+  preview status                      état de la preview du dossier courant
+  preview logs [-f] [-n 100]          journal de la preview du dossier courant
+  preview ls                          toutes les previews
+  preview down                        arrête, libère le port et la route
+  preview gc                          nettoie les previews dont le worktree a disparu
+  preview daemon                      lance le daemon (service systemd)
+
+--json est disponible partout. Le code de sortie est non nul en cas d'échec,
+avec les dernières lignes du journal sur stderr.
+`
+
+type cmd struct {
+	fs     *flag.FlagSet
+	json   bool
+	stdout io.Writer
+	stderr io.Writer
+}
+
+func Main(args []string) int {
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		fmt.Print(usage)
+		return 0
+	}
+	name, rest := args[0], args[1:]
+	c := &cmd{fs: flag.NewFlagSet("preview "+name, flag.ContinueOnError), stdout: os.Stdout, stderr: os.Stderr}
+	c.fs.SetOutput(os.Stderr)
+	c.fs.BoolVar(&c.json, "json", false, "sortie JSON")
+
+	switch name {
+	case "daemon":
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		if err := daemon.Run(); err != nil {
+			fmt.Fprintln(os.Stderr, "preview daemon :", err)
+			return 1
+		}
+		return 0
+	case "init":
+		typ := c.fs.String("type", "web", "web ou artifact")
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		return c.init(*typ)
+	case "up", "reload", "status", "down":
+		setup := false
+		if name == "reload" {
+			c.fs.BoolVar(&setup, "setup", false, "refaire setup avant de relancer")
+		}
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		root, err := findRoot()
+		if err != nil {
+			return c.fail(err, nil)
+		}
+		if name == "up" || name == "reload" {
+			fmt.Fprintf(c.stderr, "preview : %s de %s…\n", name, root)
+		}
+		resp, err := call(name, api.Request{Path: root, Setup: setup, PathEnv: os.Getenv("PATH")})
+		return c.show(name, resp, err)
+	case "ls", "gc":
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		resp, err := call(name, api.Request{})
+		return c.show(name, resp, err)
+	case "logs":
+		follow := c.fs.Bool("f", false, "suivre le journal en direct")
+		n := c.fs.Int("n", 100, "nombre de lignes")
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		return c.logs(*follow, *n)
+	}
+	fmt.Fprintf(os.Stderr, "commande inconnue : %s\n\n%s", name, usage)
+	return 2
+}
+
+// findRoot remonte depuis le dossier courant jusqu'au preview.yml. À défaut,
+// la racine du dépôt git, ou le dossier courant.
+func findRoot() (string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	for d := wd; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(filepath.Join(d, config.FileName)); err == nil {
+			return d, nil
+		}
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	if top := gitTop(wd); top != "" {
+		return top, nil
+	}
+	return wd, nil
+}
+
+func gitTop(dir string) string {
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// projectName : nom du dépôt principal (aussi depuis un worktree), sinon du dossier.
+func projectName(dir string) string {
+	if out, err := exec.Command("git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir").Output(); err == nil {
+		common := strings.TrimSpace(string(out))
+		if filepath.Base(common) == ".git" {
+			return names.Label(filepath.Base(filepath.Dir(common)))
+		}
+		return names.Label(strings.TrimSuffix(filepath.Base(common), ".git"))
+	}
+	return names.Label(filepath.Base(dir))
+}
+
+func (c *cmd) init(typ string) int {
+	if typ != config.TypeWeb && typ != config.TypeArtifact {
+		return c.fail(fmt.Errorf("type inconnu %q (web ou artifact)", typ), nil)
+	}
+	wd, _ := os.Getwd()
+	root := gitTop(wd)
+	if root == "" {
+		root = wd
+	}
+	path := filepath.Join(root, config.FileName)
+	if _, err := os.Stat(path); err == nil {
+		return c.fail(fmt.Errorf("%s existe déjà", path), nil)
+	}
+	name := projectName(root)
+	if name == "" {
+		name = "projet"
+	}
+	if err := os.WriteFile(path, []byte(config.Template(name, typ)), 0o644); err != nil {
+		return c.fail(err, nil)
+	}
+	if c.json {
+		return c.printJSON(map[string]any{"ok": true, "path": path}, true)
+	}
+	fmt.Fprintf(c.stdout, "%s créé : complète-le, puis lance `preview up`\n", path)
+	return 0
+}
+
+// ---- client du socket ----
+
+func httpClient() *http.Client {
+	sock := api.SocketPath()
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		},
+	}}
+}
+
+func daemonErr(err error) error {
+	return fmt.Errorf("le daemon ne répond pas sur %s (%v) : vérifie `systemctl status preview`", api.SocketPath(), err)
+}
+
+func call(name string, req api.Request) (*api.Response, error) {
+	body, _ := json.Marshal(req)
+	resp, err := httpClient().Post("http://preview/"+name, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, daemonErr(err)
+	}
+	defer resp.Body.Close()
+	var out api.Response
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("réponse illisible du daemon (HTTP %d) : %v", resp.StatusCode, err)
+	}
+	return &out, nil
+}
+
+// ---- affichage ----
+
+func (c *cmd) printJSON(v any, ok bool) int {
+	enc := json.NewEncoder(c.stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+	if ok {
+		return 0
+	}
+	return 1
+}
+
+func (c *cmd) fail(err error, tail []string) int {
+	if c.json {
+		return c.printJSON(api.Response{Error: err.Error(), LogTail: tail}, false)
+	}
+	fmt.Fprintln(c.stderr, "erreur :", err)
+	if len(tail) > 0 {
+		fmt.Fprintln(c.stderr, "--- dernières lignes du journal ---")
+		for _, l := range tail {
+			fmt.Fprintln(c.stderr, l)
+		}
+	}
+	return 1
+}
+
+func (c *cmd) show(name string, resp *api.Response, err error) int {
+	if err != nil {
+		return c.fail(err, nil)
+	}
+	ok := resp.OK && (name != "status" || resp.Preview == nil || resp.Preview.State != "failed")
+	if c.json {
+		return c.printJSON(resp, ok)
+	}
+	if !resp.OK {
+		return c.fail(errors.New(resp.Error), resp.LogTail)
+	}
+	switch name {
+	case "up", "reload":
+		p := resp.Preview
+		fmt.Fprintf(c.stderr, "preview : %s prêt (port %d)\n", p.ID, p.Port)
+		fmt.Fprintln(c.stdout, p.URL)
+	case "status":
+		c.status(resp.Preview)
+		if !ok {
+			return c.fail(fmt.Errorf("la preview %s est en échec : %s", resp.Preview.ID, resp.Preview.LastError), resp.LogTail)
+		}
+	case "ls":
+		c.list(resp.Previews)
+	case "down", "gc":
+		if len(resp.Removed) == 0 {
+			fmt.Fprintln(c.stdout, "rien à nettoyer")
+		}
+		for _, r := range resp.Removed {
+			fmt.Fprintln(c.stdout, "supprimé :", r)
+		}
+	}
+	return 0
+}
+
+func (c *cmd) status(p *api.Preview) {
+	w := tabwriter.NewWriter(c.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintf(w, "id\t%s\n", p.ID)
+	fmt.Fprintf(w, "état\t%s\n", p.State)
+	if p.URL != "" {
+		fmt.Fprintf(w, "url\t%s\n", p.URL)
+	}
+	fmt.Fprintf(w, "projet\t%s (branche %s, type %s)\n", p.Project, p.Branch, p.Type)
+	if p.MemoryBytes > 0 {
+		fmt.Fprintf(w, "mémoire\t%s / %s\n", human(p.MemoryBytes), human(p.MemoryMax))
+	}
+	fmt.Fprintf(w, "activité\t%s\n", ago(p.LastActivity))
+	fmt.Fprintf(w, "dossier\t%s\n", p.Path)
+	fmt.Fprintf(w, "unité\t%s\n", p.Unit)
+	if p.LastError != "" {
+		fmt.Fprintf(w, "erreur\t%s\n", p.LastError)
+	}
+	w.Flush()
+}
+
+func (c *cmd) list(ps []*api.Preview) {
+	if len(ps) == 0 {
+		fmt.Fprintln(c.stdout, "aucune preview")
+		return
+	}
+	w := tabwriter.NewWriter(c.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tPROJET\tBRANCHE\tTYPE\tÉTAT\tMÉMOIRE\tACTIVITÉ\tURL")
+	for _, p := range ps {
+		mem := "-"
+		if p.MemoryBytes > 0 {
+			mem = human(p.MemoryBytes)
+		}
+		u := p.URL
+		if u == "" {
+			u = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.Project, p.Branch, p.Type, p.State, mem, ago(p.LastActivity), u)
+	}
+	w.Flush()
+}
+
+func (c *cmd) logs(follow bool, n int) int {
+	root, err := findRoot()
+	if err != nil {
+		return c.fail(err, nil)
+	}
+	q := url.Values{"path": {root}, "lines": {strconv.Itoa(n)}}
+	if follow {
+		q.Set("follow", "1")
+	}
+	resp, err := httpClient().Get("http://preview/logs?" + q.Encode())
+	if err != nil {
+		return c.fail(daemonErr(err), nil)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(resp.Body)
+		return c.fail(errors.New(strings.TrimSpace(string(msg))), nil)
+	}
+	if c.json {
+		data, _ := io.ReadAll(resp.Body)
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		return c.printJSON(map[string]any{"ok": true, "lines": lines}, true)
+	}
+	_, _ = io.Copy(c.stdout, resp.Body)
+	return 0
+}
+
+func human(b int64) string {
+	switch {
+	case b <= 0:
+		return "-"
+	case b >= 1<<30:
+		return fmt.Sprintf("%.1f Go", float64(b)/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%d Mo", b>>20)
+	}
+	return fmt.Sprintf("%d Ko", b>>10)
+}
+
+func ago(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "à l'instant"
+	case d < time.Hour:
+		return fmt.Sprintf("il y a %d min", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("il y a %d h", int(d.Hours()))
+	}
+	return fmt.Sprintf("il y a %d j", int(d.Hours()/24))
+}

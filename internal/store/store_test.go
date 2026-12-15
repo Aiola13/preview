@@ -1,0 +1,60 @@
+package store
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+)
+
+func TestStore(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	p := &Preview{Path: "/w/a", Project: "app", Branch: "main", Label: "app-main", Port: 4100, Type: "web", Desired: "running", State: "running"}
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	// Le label et le port ne changent pas lors d'une mise à jour.
+	p2 := *p
+	p2.Label, p2.Port, p2.Branch = "autre", 4200, "login"
+	if err := s.Save(&p2); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get("/w/a")
+	if err != nil || got.Label != "app-main" || got.Port != 4100 || got.Branch != "login" {
+		t.Fatalf("Get : %+v %v", got, err)
+	}
+	if taken, _ := s.LabelTaken("app-main", "/w/b"); !taken {
+		t.Error("label app-main devrait être pris")
+	}
+	if taken, _ := s.LabelTaken("app-main", "/w/a"); taken {
+		t.Error("son propre label ne compte pas")
+	}
+	// Deux worktrees ne peuvent pas partager un port.
+	if err := s.Save(&Preview{Path: "/w/b", Project: "app", Branch: "b", Label: "app-b", Port: 4100, Type: "web"}); err == nil {
+		t.Error("port en double accepté")
+	}
+	// Plusieurs artifacts sans port.
+	for _, path := range []string{"/w/c", "/w/d"} {
+		if err := s.Save(&Preview{Path: path, Project: "cli", Branch: path, Label: "cli" + filepath.Base(path), Type: "artifact"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	used, _ := s.PortsUsed()
+	if len(used) != 1 || !used[4100] {
+		t.Errorf("ports : %v", used)
+	}
+	if err := s.Delete("/w/a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get("/w/a"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("après Delete : %v", err)
+	}
+	list, _ := s.List()
+	if len(list) != 2 {
+		t.Errorf("List : %d lignes", len(list))
+	}
+}

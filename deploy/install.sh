@@ -5,6 +5,7 @@
 #   sudo deploy/install.sh wg-add <nom>      ajoute un appareil, écrit ~/wireguard-clients/<nom>.conf
 #   sudo deploy/install.sh wg-remove <nom>   retire un appareil sans couper les autres
 #   sudo deploy/install.sh wg-list           appareils connus et dernier échange
+#   sudo deploy/install.sh daemon            linger pour dev et service systemd preview
 #
 # Les fichiers clients vont dans le dossier de l'utilisateur SSH : $CLIENT_USER,
 # par défaut celui qui a lancé sudo, sinon root.
@@ -173,10 +174,75 @@ cmd_wg_list() {
   done < <(sed -n 's/^# BEGIN peer //p' "$WG_CONF")
 }
 
+cmd_daemon() {
+  id "$DEV_USER" >/dev/null 2>&1 || die "l'utilisateur $DEV_USER n'existe pas : lance d'abord wg-setup"
+  local uid home bin unit=/etc/systemd/system/preview.service tmp
+  uid=$(id -u "$DEV_USER")
+  home=$(getent passwd "$DEV_USER" | cut -d: -f6)
+  bin=$home/.local/bin/preview
+  [ -x "$bin" ] || die "$bin absent : compile-le d'abord en tant que $DEV_USER (go build -o ~/.local/bin/preview ./cmd/preview)"
+
+  # Le gestionnaire systemd de dev tourne sans session ouverte : les previews
+  # (systemd-run --user) survivent à la déconnexion et redémarrent avec le VPS.
+  # systemd-run --user a besoin du bus D-Bus de session, absent par défaut sur Debian.
+  if ! dpkg-query -W -f='${Status}' dbus-user-session 2>/dev/null | grep -q "ok installed"; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends dbus-user-session
+  fi
+  loginctl enable-linger "$DEV_USER"
+  local i
+  for i in $(seq 1 50); do
+    [ -d "/run/user/$uid/systemd" ] && break
+    sleep 0.2
+  done
+  # Démarre le socket du bus si le gestionnaire de dev tournait avant l'installation du paquet.
+  runuser -u "$DEV_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user start dbus.socket || true
+  for i in $(seq 1 50); do
+    [ -S "/run/user/$uid/bus" ] && break
+    sleep 0.2
+  done
+  [ -S "/run/user/$uid/bus" ] || die "le bus utilisateur de $DEV_USER n'est pas disponible"
+
+  tmp=$(mktemp)
+  cat > "$tmp" <<EOF
+# Géré par preview/deploy/install.sh
+[Unit]
+Description=preview daemon
+After=network-online.target user@$uid.service
+Wants=network-online.target user@$uid.service
+
+[Service]
+User=$DEV_USER
+Group=$DEV_USER
+Environment=XDG_RUNTIME_DIR=/run/user/$uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
+ExecStart=$bin daemon
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  if ! cmp -s "$tmp" "$unit"; then
+    install -m 644 "$tmp" "$unit"
+    systemctl daemon-reload
+    echo "$unit écrit"
+  fi
+  rm -f "$tmp"
+  systemctl enable preview.service
+  systemctl restart preview.service
+  sleep 1
+  systemctl is-active preview.service >/dev/null || { journalctl -u preview.service -n 20 --no-pager; die "preview.service ne démarre pas"; }
+  echo "preview.service actif (socket /run/user/$uid/preview.sock)"
+}
+
 case "${1:-}" in
+  daemon)    cmd_daemon ;;
   wg-setup)  cmd_wg_setup ;;
   wg-add)    cmd_wg_add "${2:-}" ;;
   wg-remove) cmd_wg_remove "${2:-}" ;;
   wg-list)   cmd_wg_list ;;
-  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
