@@ -39,3 +39,19 @@ sur stderr.
 - Journal d'une preview : `~/.local/state/preview/logs/<id>.log`, le précédent
   en `.log.1`.
 - Ports attribués entre 4100 et 4999, stables par worktree, comme l'identifiant.
+
+## Projets artifact
+
+- Paquets : `deploy/install.sh podman` (Podman sans root, aucun groupe ajouté à `dev`).
+- `preview up` et `preview reload` compilent dans `podman run --cgroups=split`,
+  au sein de l'unité `preview_build-<id>.service` : `memory` et `timeout`
+  s'appliquent au conteneur, et l'arrêt de l'unité le tue.
+- Le worktree est monté à son propre chemin, le `.git` partagé d'un git worktree
+  en lecture seule. Caches par projet dans `~/.cache/preview/<projet>/`.
+- `image` doit être un nom complet (`docker.io/library/rust:1`).
+- Chaque `output` doit rester dans le worktree, liens symboliques compris, et
+  être un fichier ordinaire. Les fichiers sont copiés dans
+  `~/.local/state/preview/builds/<id>/<build>/`. On garde les 5 derniers builds
+  réussis et le dernier échec.
+- Le VPS est arm64 : pour un autre système, compile en croisé dans `build`
+  (par exemple `GOOS=linux GOARCH=amd64`).

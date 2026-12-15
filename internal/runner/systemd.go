@@ -18,8 +18,9 @@ import (
 type Spec struct {
 	Unit    string // nom complet, finit par .service
 	Desc    string
-	Dir     string // dossier de travail
-	Command string // passée à /bin/sh -c
+	Dir     string   // dossier de travail
+	Command string   // passée à /bin/sh -c, sauf si Argv est donné
+	Argv    []string // commande exacte, sans shell
 	Env     map[string]string
 	EnvFile string        // chemin absolu, déjà vérifié
 	Memory  string        // MemoryMax, par exemple 2G
@@ -52,7 +53,10 @@ func (s Spec) args(wait bool) []string {
 		a = append(a, "--setenv="+k+"="+s.Env[k])
 	}
 	if wait {
-		a = append(a, "--wait", "--collect")
+		a = append(a, "--wait")
+	}
+	if len(s.Argv) > 0 {
+		return append(append(a, "--"), s.Argv...)
 	}
 	return append(a, "--", "/bin/sh", "-c", s.Command)
 }
@@ -87,17 +91,19 @@ func (r Runner) RunWait(ctx context.Context, s Spec) error {
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
-		if err != nil {
-			msg := strings.TrimSpace(out.String())
-			if ee, ok := err.(*exec.ExitError); ok {
-				if msg == "" {
-					return fmt.Errorf("code de sortie %d", ee.ExitCode())
-				}
-				return fmt.Errorf("code de sortie %d : %s", ee.ExitCode(), msg)
-			}
-			return err
+		if err == nil {
+			return nil
 		}
-		return nil
+		// L'unité en échec reste chargée : on lit la cause (code, mémoire, délai).
+		st, serr := r.State(context.Background(), s.Unit)
+		_, _ = systemctl(context.Background(), "reset-failed", s.Unit)
+		if serr == nil && st.Result != "" && st.Result != "success" {
+			return fmt.Errorf("%s", st.Describe())
+		}
+		if msg := strings.TrimSpace(out.String()); msg != "" {
+			return fmt.Errorf("%v : %s", err, msg)
+		}
+		return err
 	case <-ctx.Done():
 		r.Stop(context.Background(), s.Unit)
 		<-done
@@ -187,6 +193,8 @@ func (s State) Describe() string {
 		return "arrêtée : délai dépassé"
 	case "exit-code":
 		return fmt.Sprintf("le process s'est arrêté avec le code %d", s.ExitCode)
+	case "resources":
+		return "systemd n'a pas pu lancer la commande (ressources)"
 	case "signal", "core-dump":
 		return "le process a été tué par un signal"
 	}

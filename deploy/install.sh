@@ -6,6 +6,7 @@
 #   sudo deploy/install.sh wg-remove <nom>   retire un appareil sans couper les autres
 #   sudo deploy/install.sh wg-list           appareils connus et dernier échange
 #   sudo deploy/install.sh daemon            linger pour dev et service systemd preview
+#   sudo deploy/install.sh podman            Podman sans root pour les builds artifact
 #
 # Les fichiers clients vont dans le dossier de l'utilisateur SSH : $CLIENT_USER,
 # par défaut celui qui a lancé sudo, sinon root.
@@ -238,11 +239,26 @@ EOF
   echo "preview.service actif (socket /run/user/$uid/preview.sock)"
 }
 
+cmd_podman() {
+  id "$DEV_USER" >/dev/null 2>&1 || die "l'utilisateur $DEV_USER n'existe pas : lance d'abord wg-setup"
+  local uid
+  uid=$(id -u "$DEV_USER")
+  # Podman sans root. dev n'entre dans aucun groupe docker ou podman.
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+    podman crun passt uidmap catatonit
+  # Plages d'UID et de GID pour les conteneurs de dev.
+  grep -q "^$DEV_USER:" /etc/subuid || die "pas de plage subuid pour $DEV_USER"
+  grep -q "^$DEV_USER:" /etc/subgid || die "pas de plage subgid pour $DEV_USER"
+  runuser -u "$DEV_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" HOME="$(getent passwd "$DEV_USER" | cut -d: -f6)" \
+    sh -c 'cd && podman system migrate && podman info --format "podman {{.Version.Version}}, cgroups {{.Host.CgroupsVersion}}, stockage {{.Store.GraphDriverName}}, réseau {{.Host.NetworkBackend}}, rootless {{.Host.Security.Rootless}}"'
+}
+
 case "${1:-}" in
   daemon)    cmd_daemon ;;
+  podman)    cmd_podman ;;
   wg-setup)  cmd_wg_setup ;;
   wg-add)    cmd_wg_add "${2:-}" ;;
   wg-remove) cmd_wg_remove "${2:-}" ;;
   wg-list)   cmd_wg_list ;;
-  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

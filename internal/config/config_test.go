@@ -40,10 +40,27 @@ func TestErrors(t *testing.T) {
 		"name: a\ntype: web\nrun: x\nenv_file: /e\n":    "env_file doit être",
 		"name: a\ntype: artifact\nimage: i\nbuild: b\n": "output doit lister",
 	}
+	cases["name: a\ntype: artifact\nimage: rust:1\nbuild: b\noutput: [x]\n"] = "nom complet"
+	cases["name: a\ntype: artifact\nimage: --privileged.x/y\nbuild: b\noutput: [x]\n"] = "nom complet"
 	for in, want := range cases {
 		_, err := Parse([]byte(in))
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q : erreur %v, attendu %q", in, err, want)
+		}
+	}
+}
+
+func TestQualifiedImage(t *testing.T) {
+	ok := []string{"docker.io/library/rust:1", "ghcr.io/a/b:v1.2", "localhost/img", "registry:5000/x", "docker.io/library/golang@sha256:" + strings.Repeat("a", 64)}
+	bad := []string{"rust:1", "library/rust", "-x.io/y", "docker.io/Library/rust", "docker.io/a b", ""}
+	for _, i := range ok {
+		if !QualifiedImage(i) {
+			t.Errorf("%s refusée", i)
+		}
+	}
+	for _, i := range bad {
+		if QualifiedImage(i) {
+			t.Errorf("%s acceptée", i)
 		}
 	}
 }

@@ -53,7 +53,20 @@ type Config struct {
 	Timeout       Duration `yaml:"timeout"`
 }
 
-var memoryRe = regexp.MustCompile(`^[1-9][0-9]*[KMGT]?$`)
+var (
+	memoryRe = regexp.MustCompile(`^[1-9][0-9]*[KMGT]?$`)
+	imageRe  = regexp.MustCompile(`^([a-z0-9][a-z0-9.-]*)(:[0-9]+)?/[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(@sha256:[a-f0-9]{64})?$`)
+)
+
+// QualifiedImage exige un registre explicite : Podman ne doit pas avoir à
+// deviner où chercher une image au nom court.
+func QualifiedImage(img string) bool {
+	m := imageRe.FindStringSubmatch(img)
+	if m == nil {
+		return false
+	}
+	return m[1] == "localhost" || m[2] != "" || strings.Contains(m[1], ".")
+}
 
 // Load lit dir/preview.yml, applique les valeurs par défaut et valide.
 func Load(dir string) (*Config, error) {
@@ -115,6 +128,8 @@ func (c *Config) validate() error {
 	case TypeArtifact:
 		if c.Image == "" {
 			errs = append(errs, "image est obligatoire pour un projet artifact")
+		} else if !QualifiedImage(c.Image) {
+			errs = append(errs, fmt.Sprintf("image %q : donne le nom complet avec le registre (exemple : docker.io/library/rust:1)", c.Image))
 		}
 		if strings.TrimSpace(c.Build) == "" {
 			errs = append(errs, "build est obligatoire pour un projet artifact")

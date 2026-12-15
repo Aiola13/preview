@@ -2,8 +2,10 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestStore(t *testing.T) {
@@ -56,5 +58,30 @@ func TestStore(t *testing.T) {
 	list, _ := s.List()
 	if len(list) != 2 {
 		t.Errorf("List : %d lignes", len(list))
+	}
+}
+
+func TestBuilds(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	base := time.Now()
+	for i, st := range []string{"ok", "failed", "ok"} {
+		b := &Build{ID: fmt.Sprintf("b%d", i), Path: "/w/a", Label: "a", Commit: "abc", Status: st, StartedAt: base.Add(time.Duration(i) * time.Second),
+			Files: []BuildFile{{Name: "app", Size: 3, SHA256: "x"}}, Size: 3}
+		if err := s.AddBuild(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bs, err := s.Builds("/w/a")
+	if err != nil || len(bs) != 3 || bs[0].ID != "b2" || bs[0].Files[0].Name != "app" {
+		t.Fatalf("Builds : %v %+v", err, bs)
+	}
+	_ = s.DeleteBuild("b2")
+	_ = s.DeleteBuilds("/w/a")
+	if bs, _ := s.Builds("/w/a"); len(bs) != 0 {
+		t.Errorf("reste %d builds", len(bs))
 	}
 }

@@ -31,6 +31,25 @@ type Preview struct {
 	MemoryMax    int64     `json:"memory_max,omitempty"`
 	LastActivity time.Time `json:"last_activity"`
 	LastError    string    `json:"last_error,omitempty"`
+	Builds       []*Build  `json:"builds,omitempty"`
+}
+
+type BuildFile struct {
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+	Local  string `json:"local"` // chemin sur le VPS
+}
+
+type Build struct {
+	ID         string       `json:"id"`
+	Commit     string       `json:"commit"`
+	Status     string       `json:"status"`
+	StartedAt  time.Time    `json:"started_at"`
+	DurationMS int64        `json:"duration_ms"`
+	Size       int64        `json:"size"`
+	Files      []*BuildFile `json:"files,omitempty"`
+	Error      string       `json:"error,omitempty"`
 }
 
 type Response struct {

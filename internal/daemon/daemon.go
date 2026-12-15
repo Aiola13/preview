@@ -43,6 +43,9 @@ type Daemon struct {
 	pub    publish.Publisher
 	logDir string
 
+	buildsDir string // fichiers produits par les builds artifact
+	cacheDir  string // caches de compilation partagés par projet
+
 	allocMu sync.Mutex // attribution des labels et des ports
 	locksMu sync.Mutex
 	locks   map[string]*sync.Mutex // une opération à la fois par worktree
@@ -63,7 +66,11 @@ func Run() error {
 	}
 	defer st.Close()
 
-	d := &Daemon{store: st, pub: publish.Local{}, logDir: logDir, locks: map[string]*sync.Mutex{}}
+	d := &Daemon{store: st, pub: publish.Local{}, logDir: logDir, locks: map[string]*sync.Mutex{},
+		buildsDir: filepath.Join(stateDir, "builds"), cacheDir: cacheDir()}
+	if err := os.MkdirAll(d.buildsDir, 0o700); err != nil {
+		return err
+	}
 
 	sock := api.SocketPath()
 	_ = os.Remove(sock)
@@ -90,6 +97,14 @@ func Run() error {
 	}
 	log.Print("preview daemon arrêté ; les previews continuent de tourner")
 	return nil
+}
+
+func cacheDir() string {
+	if c := os.Getenv("XDG_CACHE_HOME"); c != "" {
+		return filepath.Join(c, "preview")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".cache", "preview")
 }
 
 func (d *Daemon) lock(path string) func() {
@@ -333,11 +348,19 @@ func (d *Daemon) waitHealthy(ctx context.Context, p *store.Preview, cfg *config.
 func (d *Daemon) remove(ctx context.Context, p *store.Preview) error {
 	d.run.Stop(ctx, runUnit(p))
 	d.run.Stop(ctx, setupUnit(p))
+	d.run.Stop(ctx, buildUnit(p))
+	if p.Type == config.TypeArtifact {
+		d.removeContainer(p)
+	}
 	if err := d.pub.Unpublish(ctx, p.Label); err != nil {
 		log.Printf("unpublish %s : %v", p.Label, err)
 	}
 	_ = os.Remove(d.logPath(p))
 	_ = os.Remove(d.logPath(p) + ".1")
+	_ = os.RemoveAll(filepath.Join(d.buildsDir, p.Label))
+	if err := d.store.DeleteBuilds(p.Path); err != nil {
+		return err
+	}
 	return d.store.Delete(p.Path)
 }
 
@@ -359,6 +382,13 @@ func (d *Daemon) restore(ctx context.Context) {
 		log.Printf("sync des routes : %v", err)
 	}
 	for _, p := range list {
+		if p.Type == config.TypeArtifact && p.State == "building" {
+			// Le daemon a été coupé pendant un build : il ne peut plus en récupérer le résultat.
+			d.run.Stop(ctx, buildUnit(p))
+			d.removeContainer(p)
+			_ = d.fail(p, errors.New("build interrompu par un redémarrage du daemon : relance `preview reload`"))
+			continue
+		}
 		if p.Type != config.TypeWeb || p.Desired != "running" {
 			continue
 		}
@@ -395,7 +425,9 @@ func (d *Daemon) view(ctx context.Context, p *store.Preview) *api.Preview {
 	if p.Port != 0 {
 		v.URL, v.Host = d.pub.URL(route(p))
 	}
-	if p.Type != config.TypeWeb {
+	if p.Type == config.TypeArtifact {
+		v.Unit = buildUnit(p)
+		v.Builds = d.buildViews(p)
 		return v
 	}
 	st, err := d.run.State(ctx, runUnit(p))
@@ -492,8 +524,18 @@ func (d *Daemon) launch(ctx context.Context, req api.Request, reload bool) api.R
 	if err != nil {
 		return errResp(err)
 	}
+	title := "up"
+	if reload {
+		title = "reload"
+	}
 	if cfg.Type == config.TypeArtifact {
-		return errResp(errors.New("le type artifact n'est pas encore pris en charge (étape 2)"))
+		_, err := d.build(ctx, p, cfg, title)
+		resp := api.Response{OK: err == nil, Preview: d.view(context.Background(), p)}
+		if err != nil {
+			resp.Error = err.Error()
+			resp.LogTail = d.tail(p, 60)
+		}
+		return resp
 	}
 	if !reload {
 		if st, err := d.run.State(ctx, runUnit(p)); err == nil && st.Running() && p.State == "running" {
@@ -503,15 +545,11 @@ func (d *Daemon) launch(ctx context.Context, req api.Request, reload bool) api.R
 		}
 	}
 	setup := !reload || req.Setup || created
-	title := "up"
-	if reload {
-		title = "reload"
-	}
 	err = d.start(ctx, p, cfg, setup, title)
 	resp := api.Response{OK: err == nil, Preview: d.view(context.Background(), p)}
 	if err != nil {
 		resp.Error = err.Error()
-		resp.LogTail = d.tail(p, 40)
+		resp.LogTail = d.tail(p, 60)
 	}
 	return resp
 }
@@ -581,9 +619,9 @@ func (d *Daemon) gc(ctx context.Context, _ api.Request) api.Response {
 			resp.Removed = append(resp.Removed, p.Label)
 			continue
 		}
-		known[runUnit(p)], known[setupUnit(p)] = true, true
+		known[runUnit(p)], known[setupUnit(p)], known[buildUnit(p)] = true, true, true
 	}
-	for _, prefix := range []string{runPrefix, setupPrefix} {
+	for _, prefix := range []string{runPrefix, setupPrefix, buildPrefix} {
 		units, err := d.run.List(ctx, prefix)
 		if err != nil {
 			return errResp(err)

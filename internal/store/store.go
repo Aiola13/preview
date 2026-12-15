@@ -3,6 +3,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -47,6 +48,19 @@ CREATE TABLE IF NOT EXISTS previews (
   last_activity INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS previews_port ON previews(port) WHERE port <> 0;
+CREATE TABLE IF NOT EXISTS builds (
+  id          TEXT PRIMARY KEY,
+  path        TEXT NOT NULL,
+  label       TEXT NOT NULL,
+  commit_id   TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  started_at  INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  files       TEXT NOT NULL DEFAULT '[]',
+  size        INTEGER NOT NULL DEFAULT 0,
+  error       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS builds_path ON builds(path, started_at);
 `
 
 func Open(path string) (*Store, error) {
@@ -152,4 +166,69 @@ func (s *Store) PortsUsed() (map[int]bool, error) {
 		used[p] = true
 	}
 	return used, rows.Err()
+}
+
+// BuildFile est un fichier produit par un build, copié hors du worktree.
+type BuildFile struct {
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+type Build struct {
+	ID        string
+	Path      string
+	Label     string
+	Commit    string
+	Status    string // ok ou failed
+	StartedAt time.Time
+	Duration  time.Duration
+	Files     []BuildFile
+	Size      int64
+	Error     string
+}
+
+func (s *Store) AddBuild(b *Build) error {
+	files, err := json.Marshal(b.Files)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO builds (id, path, label, commit_id, status, started_at, duration_ms, files, size, error)
+VALUES (?,?,?,?,?,?,?,?,?,?)`, b.ID, b.Path, b.Label, b.Commit, b.Status, b.StartedAt.UnixMilli(), b.Duration.Milliseconds(), string(files), b.Size, b.Error)
+	return err
+}
+
+// Builds renvoie les builds d'un worktree, du plus récent au plus ancien.
+func (s *Store) Builds(path string) ([]*Build, error) {
+	rows, err := s.db.Query(`SELECT id, path, label, commit_id, status, started_at, duration_ms, files, size, error
+FROM builds WHERE path = ? ORDER BY started_at DESC, id DESC`, path)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Build
+	for rows.Next() {
+		var b Build
+		var started, dur int64
+		var files string
+		if err := rows.Scan(&b.ID, &b.Path, &b.Label, &b.Commit, &b.Status, &started, &dur, &files, &b.Size, &b.Error); err != nil {
+			return nil, err
+		}
+		b.StartedAt, b.Duration = time.UnixMilli(started), time.Duration(dur)*time.Millisecond
+		if err := json.Unmarshal([]byte(files), &b.Files); err != nil {
+			return nil, err
+		}
+		out = append(out, &b)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteBuild(id string) error {
+	_, err := s.db.Exec(`DELETE FROM builds WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) DeleteBuilds(path string) error {
+	_, err := s.db.Exec(`DELETE FROM builds WHERE path = ?`, path)
+	return err
 }

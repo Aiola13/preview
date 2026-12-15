@@ -247,6 +247,16 @@ func (c *cmd) show(name string, resp *api.Response, err error) int {
 	switch name {
 	case "up", "reload":
 		p := resp.Preview
+		if p.Type == config.TypeArtifact {
+			if len(p.Builds) > 0 {
+				b := p.Builds[0]
+				fmt.Fprintf(c.stderr, "preview : %s compilé en %s (commit %s)\n", p.ID, time.Duration(b.DurationMS)*time.Millisecond, b.Commit)
+				for _, f := range b.Files {
+					fmt.Fprintln(c.stdout, f.Local)
+				}
+			}
+			return 0
+		}
 		fmt.Fprintf(c.stderr, "preview : %s prêt (port %d)\n", p.ID, p.Port)
 		fmt.Fprintln(c.stdout, p.URL)
 	case "status":
@@ -283,6 +293,15 @@ func (c *cmd) status(p *api.Preview) {
 	fmt.Fprintf(w, "unité\t%s\n", p.Unit)
 	if p.LastError != "" {
 		fmt.Fprintf(w, "erreur\t%s\n", p.LastError)
+	}
+	for i, b := range p.Builds {
+		if i == 0 {
+			fmt.Fprintln(w, "builds\t")
+		}
+		fmt.Fprintf(w, "  %s\t%s, commit %s, %s, %s\n", b.ID, b.Status, b.Commit, time.Duration(b.DurationMS)*time.Millisecond, human(b.Size))
+		for _, f := range b.Files {
+			fmt.Fprintf(w, "\t  %s (%s)\n", f.Local, human(f.Size))
+		}
 	}
 	w.Flush()
 }
