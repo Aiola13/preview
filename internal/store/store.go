@@ -138,6 +138,12 @@ ON CONFLICT(path) DO UPDATE SET project=excluded.project, branch=excluded.branch
 	return err
 }
 
+// TouchLabel avance la dernière activité d'une preview (requêtes reçues par le proxy).
+func (s *Store) TouchLabel(label string, t time.Time) error {
+	_, err := s.db.Exec(`UPDATE previews SET last_activity = ? WHERE label = ? AND last_activity < ?`, t.Unix(), label, t.Unix())
+	return err
+}
+
 func (s *Store) Delete(path string) error {
 	_, err := s.db.Exec(`DELETE FROM previews WHERE path = ?`, path)
 	return err

@@ -22,6 +22,7 @@ import (
 
 	"preview/internal/api"
 	"preview/internal/config"
+	"preview/internal/daemonconf"
 	"preview/internal/names"
 	"preview/internal/pathutil"
 	"preview/internal/publish"
@@ -49,7 +50,12 @@ type Daemon struct {
 	allocMu sync.Mutex // attribution des labels et des ports
 	locksMu sync.Mutex
 	locks   map[string]*sync.Mutex // une opération à la fois par worktree
+
+	activity sync.Map // label -> time.Time, écrit en base toutes les 30 s
 }
+
+// reserved : labels gardés pour le daemon lui-même (interface web).
+var reserved = map[string]bool{"dev": true, "www": true}
 
 func Run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -66,8 +72,23 @@ func Run() error {
 	}
 	defer st.Close()
 
-	d := &Daemon{store: st, pub: publish.Local{}, logDir: logDir, locks: map[string]*sync.Mutex{},
+	dc, err := daemonconf.Load()
+	if err != nil {
+		return err
+	}
+	d := &Daemon{store: st, logDir: logDir, locks: map[string]*sync.Mutex{},
 		buildsDir: filepath.Join(stateDir, "builds"), cacheDir: cacheDir()}
+	switch dc.Mode {
+	case daemonconf.ModeLocal:
+		d.pub = publish.Local{}
+	case daemonconf.ModeWireGuard:
+		_, allow, _ := net.ParseCIDR(dc.AllowNet)
+		px := &publish.Proxy{ListenIP: dc.ListenIP, HTTPPort: dc.HTTPPort, BaseDomain: dc.BaseDomain,
+			ByPort: dc.Addressing == daemonconf.AddrPort, Allow: allow, OnRequest: d.touch}
+		px.Start(ctx)
+		d.pub = px
+	}
+	go d.flushActivity(ctx)
 	if err := os.MkdirAll(d.buildsDir, 0o700); err != nil {
 		return err
 	}
@@ -97,6 +118,25 @@ func Run() error {
 	}
 	log.Print("preview daemon arrêté ; les previews continuent de tourner")
 	return nil
+}
+
+func (d *Daemon) touch(label string) { d.activity.Store(label, time.Now()) }
+
+func (d *Daemon) flushActivity(ctx context.Context) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		d.activity.Range(func(k, v any) bool {
+			d.activity.Delete(k)
+			_ = d.store.TouchLabel(k.(string), v.(time.Time))
+			return true
+		})
+	}
 }
 
 func cacheDir() string {
@@ -184,7 +224,7 @@ func (d *Daemon) freeLabel(base, path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !taken {
+		if !taken && !reserved[cand] {
 			return cand, nil
 		}
 	}

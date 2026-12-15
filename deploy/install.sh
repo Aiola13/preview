@@ -208,8 +208,9 @@ cmd_daemon() {
 # Géré par preview/deploy/install.sh
 [Unit]
 Description=preview daemon
-After=network-online.target user@$uid.service
-Wants=network-online.target user@$uid.service
+# Le proxy écoute sur l'IP WireGuard : wg0 doit être monté avant.
+After=network-online.target user@$uid.service wg-quick@$WG_IF.service
+Wants=network-online.target user@$uid.service wg-quick@$WG_IF.service
 
 [Service]
 User=$DEV_USER
@@ -219,6 +220,9 @@ Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
 ExecStart=$bin daemon
 Restart=on-failure
 RestartSec=2
+# Écouter sur le port 80 sans root, et rien d'autre.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 ProtectSystem=full
 PrivateTmp=yes

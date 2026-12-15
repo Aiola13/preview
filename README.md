@@ -55,3 +55,30 @@ sur stderr.
   réussis et le dernier échec.
 - Le VPS est arm64 : pour un autre système, compile en croisé dans `build`
   (par exemple `GOOS=linux GOARCH=amd64`).
+
+## Publication (mode wireguard)
+
+Configuration du daemon : `~/.config/preview/config.yml`.
+
+    mode: wireguard               # local, wireguard (domain : plus tard)
+    listen_ip: 10.77.0.1          # jamais 0.0.0.0
+    http_port: 80
+    base_domain: 10-77-0-1.nip.io
+    addressing: host              # port si le réseau refuse nip.io
+    allow_net: 10.77.0.0/24
+
+- Le daemon contient un reverse proxy (WebSocket compris) sur
+  `10.77.0.1:80` : `http://<id>.10-77-0-1.nip.io`. Il refuse les connexions
+  hors de `allow_net`. Avec `addressing: port`, chaque preview est publiée sur
+  `http://10.77.0.1:<port>`.
+- Le service a `CAP_NET_BIND_SERVICE` et démarre après `wg-quick@wg0`.
+- Après un changement de mode : `sudo systemctl restart preview`, puis
+  `preview reload` dans chaque projet pour mettre à jour `PREVIEW_URL`.
+- Le nom d'hôte d'origine est transmis : les serveurs de dev doivent
+  l'autoriser. Pour Vite :
+
+      export default { server: { allowedHosts: [process.env.PREVIEW_HOST].filter(Boolean) } }
+
+- Les adresses sont en `http://` : le navigateur désactive les fonctions
+  réservées au HTTPS. Pour les tester : `ssh -N -L 4101:localhost:4101 vps`,
+  puis `http://localhost:4101`.

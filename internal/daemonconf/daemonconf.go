@@ -1,0 +1,99 @@
+// Package daemonconf lit la configuration du daemon :
+// ~/.config/preview/config.yml. Sans fichier, le mode wireguard s'applique.
+package daemonconf
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+const (
+	ModeLocal     = "local"     // 127.0.0.1 seulement, pour le développement
+	ModeWireGuard = "wireguard" // proxy intégré sur l'IP WireGuard, sous-domaines nip.io
+	ModeDomain    = "domain"    // Caddy et *.dev.TONDOMAINE.com (étape 7)
+
+	AddrHost = "host" // http://<id>.<base_domain>
+	AddrPort = "port" // http://<listen_ip>:<port>, si le réseau bloque nip.io
+)
+
+type Config struct {
+	Mode       string `yaml:"mode"`
+	ListenIP   string `yaml:"listen_ip"`
+	HTTPPort   int    `yaml:"http_port"`
+	BaseDomain string `yaml:"base_domain"`
+	Addressing string `yaml:"addressing"`
+	AllowNet   string `yaml:"allow_net"` // seules ces adresses peuvent joindre le proxy
+}
+
+func Path() string {
+	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+		return filepath.Join(d, "preview", "config.yml")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "preview", "config.yml")
+}
+
+func Load() (*Config, error) {
+	c := &Config{}
+	data, err := os.ReadFile(Path())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil {
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		if err := dec.Decode(c); err != nil && err.Error() != "EOF" {
+			return nil, fmt.Errorf("%s : %w", Path(), err)
+		}
+	}
+	if err := c.defaults(); err != nil {
+		return nil, fmt.Errorf("%s : %w", Path(), err)
+	}
+	return c, nil
+}
+
+func (c *Config) defaults() error {
+	if c.Mode == "" {
+		c.Mode = ModeWireGuard
+	}
+	if c.ListenIP == "" {
+		c.ListenIP = "10.77.0.1"
+	}
+	if c.HTTPPort == 0 {
+		c.HTTPPort = 80
+	}
+	if c.BaseDomain == "" {
+		c.BaseDomain = strings.ReplaceAll(c.ListenIP, ".", "-") + ".nip.io"
+	}
+	c.BaseDomain = strings.ToLower(strings.TrimSuffix(c.BaseDomain, "."))
+	if c.Addressing == "" {
+		c.Addressing = AddrHost
+	}
+	if c.AllowNet == "" {
+		c.AllowNet = "10.77.0.0/24"
+	}
+	switch c.Mode {
+	case ModeLocal, ModeWireGuard:
+	case ModeDomain:
+		return errors.New("le mode domain arrive à l'étape 7")
+	default:
+		return fmt.Errorf("mode inconnu %q (local, wireguard ou domain)", c.Mode)
+	}
+	if ip := net.ParseIP(c.ListenIP); ip == nil || ip.IsUnspecified() {
+		return fmt.Errorf("listen_ip invalide %q : donne une adresse précise, jamais 0.0.0.0", c.ListenIP)
+	}
+	if c.Addressing != AddrHost && c.Addressing != AddrPort {
+		return fmt.Errorf("addressing inconnu %q (host ou port)", c.Addressing)
+	}
+	if _, _, err := net.ParseCIDR(c.AllowNet); err != nil {
+		return fmt.Errorf("allow_net invalide : %w", err)
+	}
+	return nil
+}
