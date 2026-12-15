@@ -10,6 +10,7 @@
 #   sudo deploy/install.sh build             compile preview en tant que dev, dans ~/.local/bin
 #   sudo deploy/install.sh config            config du daemon par défaut, si absente
 #   sudo deploy/install.sh daemon            linger pour dev et service systemd preview
+#   sudo deploy/install.sh playwright        Chromium (paquet Debian) et Playwright pour preview check
 #   sudo deploy/install.sh harden            coupe LLMNR et mDNS de systemd-resolved
 #   sudo deploy/install.sh check             vérifie l'installation, sans rien modifier
 #   sudo deploy/install.sh wg-add <nom>      ajoute un appareil, écrit ~/wireguard-clients/<nom>.conf
@@ -66,7 +67,7 @@ as_dev() {
   uid=$(id -u "$DEV_USER")
   home=$(dev_home)
   (cd "$home" && runuser -u "$DEV_USER" -- env HOME="$home" USER="$DEV_USER" XDG_RUNTIME_DIR="/run/user/$uid" \
-    PATH="$home/.local/go/bin:$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@")
+    PATH="$home/.local/go/bin:$home/.local/node/bin:$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@")
 }
 
 need_dev() { id "$DEV_USER" >/dev/null 2>&1 || die "l'utilisateur $DEV_USER n'existe pas : lance d'abord wg-setup"; }
@@ -366,6 +367,27 @@ EOF
   echo "$cfg écrit"
 }
 
+# playwright : le navigateur vient de Debian (mises à jour de sécurité par
+# apt) ; Playwright lui-même est installé en tant que dev, en version fixée.
+cmd_playwright() {
+  need_dev
+  local pkgs="chromium-headless-shell fonts-liberation fonts-noto-color-emoji" missing="" p dir
+  for p in $pkgs; do dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"; done
+  if [ -n "$missing" ]; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $missing
+  else
+    echo "Chromium déjà installé"
+  fi
+  dir="$(dev_home)/.local/share/preview/playwright"
+  as_dev mkdir -p "$dir"
+  if ! as_dev cmp -s "$REPO/deploy/playwright/package.json" "$dir/package.json" || [ ! -d "$dir/node_modules/playwright-core" ]; then
+    as_dev cp "$REPO/deploy/playwright/package.json" "$dir/package.json"
+    as_dev sh -c "cd '$dir' && npm install --no-audit --no-fund --omit=dev --ignore-scripts --loglevel=error"
+  fi
+  echo "Playwright $(as_dev sh -c "cd '$dir' && node -p 'require(\"playwright-core/package.json\").version'"), $(chromium-headless-shell --version 2>/dev/null || echo 'chromium ?')"
+}
+
 # harden coupe LLMNR et mDNS : systemd-resolved les écoute sur toutes les
 # interfaces, IP publique comprise (port 5355).
 cmd_harden() {
@@ -437,6 +459,7 @@ cmd_all() {
   echo "== preview"; cmd_build
   echo "== Config";  cmd_config
   echo "== Service"; cmd_daemon
+  echo "== Playwright"; cmd_playwright
   if [ $harden = 1 ]; then echo "== LLMNR"; cmd_harden; fi
   echo "== Vérification"; cmd_check
 }
@@ -447,6 +470,7 @@ case "${1:-}" in
   build)     cmd_build ;;
   config)    cmd_config ;;
   harden)    cmd_harden ;;
+  playwright) cmd_playwright ;;
   check)     cmd_check ;;
   daemon)    cmd_daemon ;;
   podman)    cmd_podman ;;
@@ -454,5 +478,5 @@ case "${1:-}" in
   wg-add)    cmd_wg_add "${2:-}" ;;
   wg-remove) cmd_wg_remove "${2:-}" ;;
   wg-list)   cmd_wg_list ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

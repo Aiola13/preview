@@ -148,6 +148,7 @@ Variables fournies aux commandes : `PORT`, `PREVIEW_URL`, `PREVIEW_HOST`, `PREVI
 | `preview ls` | Toutes les previews |
 | `preview down` | Arrête et libère le port et la route |
 | `preview gc` | Nettoie les previews dont le worktree a disparu |
+| `preview check [--path /x]` | Ouvre la preview web dans Chromium (ordinateur et mobile) : deux captures, erreurs console et réseau |
 | `preview clean [--apply]` | Liste les vieux builds, images, caches et worktrees fusionnés à supprimer ; ne supprime qu'avec `--apply` |
 
 Règles communes :
@@ -186,6 +187,16 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - `output` ne peut pas désigner un fichier hors du worktree, y compris par lien symbolique.
 - Aucun secret de production sur ce VPS.
 
+## Vérification dans un navigateur
+
+`preview check` ouvre l'adresse publiée d'une preview web avec Playwright, en 1440×900 puis en 390×844 (mobile, écran tactile, densité ×2). Il enregistre une capture pleine page pour chaque taille et relève les erreurs console, les exceptions JavaScript, les requêtes en échec et les réponses HTTP 400 ou plus. Code de sortie non nul s'il y a une erreur.
+
+- Chromium vient du paquet Debian `chromium-headless-shell` (mises à jour de sécurité par apt), installé par le script d'installation ; Playwright est installé en tant que `dev`, en version fixée.
+- La vérification tourne dans sa propre unité (1 Go, 1 cœur, 2 minutes au plus, dans `preview.slice`), avec le bac à sable de Chromium actif. Chromium résout lui-même le nom de la preview vers `10.77.0.1`.
+- Dans `preview.yml` : `check.paths` (pages à ouvrir, `/` par défaut) et `check.ignore` (textes d'erreurs à ignorer).
+- Les 5 dernières vérifications de chaque preview sont gardées dans `~/.local/state/preview/checks/`.
+- `/preview` lance `preview check` après chaque `reload` réussi d'un projet web, regarde les captures et corrige les erreurs, dans la limite des trois essais.
+
 ## Nettoyage
 
 Le daemon fait chaque jour le nettoyage décrit ci-dessous. Par défaut, il le simule seulement (`cleanup: report` dans sa config) : la liste va dans son journal, et `preview clean` l'affiche. Avec `cleanup: on`, il supprime vraiment.
@@ -199,7 +210,7 @@ Le daemon fait chaque jour le nettoyage décrit ci-dessous. Par défaut, il le s
 
 ## Intégration avec les agents
 
-- **Claude Code** : une commande personnalisée `/preview` qui lance `preview reload`, lit l'erreur en cas d'échec, corrige et recommence, trois fois au maximum.
+- **Claude Code** : une commande personnalisée `/preview` qui lance `preview reload`, puis `preview check` pour un projet web, lit les erreurs et les captures, corrige et recommence, trois fois au maximum.
 - **Autres agents** : un bloc à coller dans `AGENTS.md`, qui explique `preview up`, `preview reload` et `preview logs`.
 - **T3 Code** : `preview up` comme script lancé à la création d'un worktree.
 - **Optionnel** : un hook de fin de tour qui relance la compilation des projets `artifact`.
@@ -227,6 +238,7 @@ Arrête-toi à la fin de chaque étape et montre ce qui fonctionne.
 - [ ] Redémarrer le VPS restaure les adresses et les routes.
 - [ ] Supprimer un worktree libère son port, sa route et ses process.
 - [ ] Une preview qui dépasse sa limite de mémoire s'arrête sans gêner les autres.
+- [ ] `preview check` relève une exception JavaScript, une erreur console, une ressource en 404 et une requête refusée, et produit une capture ordinateur et une capture mobile.
 - [ ] `preview clean` simule par défaut ; avec `--apply`, il retire un worktree fusionné et propre et garde ceux qui ont des modifications non commitées, des fichiers non suivis, un stash ou un verrou.
 - [ ] Une preview qui sature le CPU reste à sa limite, et des previews qui saturent toutes ensemble restent sous la limite commune : SSH, l'interface et une preview au repos répondent sans délai.
 - [ ] Un scan TCP externe de l'IP publique ne montre que SSH.

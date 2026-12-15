@@ -37,6 +37,7 @@ const usage = `preview : environnements de test pour agents IA
   preview reload [--setup]            relance ou recompile, sans refaire setup sauf avec --setup
   preview status                      état de la preview du dossier courant
   preview logs [-f] [-n 100]          journal de la preview du dossier courant
+  preview check [--path /x]           ouvre la preview (ordinateur et mobile) : captures, erreurs console et réseau
   preview ls                          toutes les previews
   preview down                        arrête, libère le port et la route
   preview gc                          nettoie les previews dont le worktree a disparu
@@ -104,6 +105,33 @@ func Main(args []string) int {
 		}
 		resp, err := call(name, api.Request{})
 		return c.show(name, resp, err)
+	case "check":
+		var paths stringList
+		c.fs.Var(&paths, "path", "page à ouvrir, répétable (par défaut : check.paths, sinon /)")
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		root, err := findRoot()
+		if err != nil {
+			return c.fail(err, nil)
+		}
+		fmt.Fprintf(c.stderr, "preview : check de %s…\n", root)
+		resp, err := call(name, api.Request{Path: root, Paths: paths, PathEnv: os.Getenv("PATH")})
+		if err != nil {
+			return c.fail(err, nil)
+		}
+		if c.json {
+			return c.printJSON(resp, resp.OK)
+		}
+		if resp.Check == nil {
+			return c.fail(errors.New(resp.Error), resp.LogTail)
+		}
+		c.checkReport(resp.Check)
+		if !resp.OK {
+			fmt.Fprintln(c.stderr, "erreur :", resp.Error)
+			return 1
+		}
+		return 0
 	case "clean":
 		apply := c.fs.Bool("apply", false, "supprimer vraiment (sans : simulation)")
 		grace := c.fs.Int("grace", -1, "délai des worktrees en jours (par défaut : config du daemon)")
@@ -521,4 +549,49 @@ func (c *cmd) cleanReport(r *api.CleanReport) {
 		}
 	}
 	w.Flush()
+}
+
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, ",") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
+
+func (c *cmd) checkReport(r *api.CheckReport) {
+	fmt.Fprintf(c.stdout, "%s (%s)\n\n", r.ID, r.URL)
+	w := tabwriter.NewWriter(c.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "TAILLE\tPAGE\tHTTP\tERREURS\tAVERT.\tCAPTURE")
+	for _, p := range r.Pages {
+		fmt.Fprintf(w, "%s %dx%d\t%s\t%d\t%d\t%d\t%s\n", p.Viewport, p.Width, p.Height, p.Path, p.Status, len(p.Errors), len(p.Warnings), p.Screenshot)
+	}
+	w.Flush()
+	for _, p := range r.Pages {
+		for _, m := range p.Errors {
+			line := fmt.Sprintf("[%s %s] %s : %s", p.Viewport, p.Path, m.Kind, firstLine(m.Text))
+			if m.URL != "" {
+				line += " (" + m.URL + ")"
+			}
+			fmt.Fprintln(c.stdout, "  erreur  "+line)
+		}
+	}
+	// Les avertissements sont souvent identiques d'une taille à l'autre : une fois chacun.
+	seen := map[string]bool{}
+	for _, p := range r.Pages {
+		for _, m := range p.Warnings {
+			if t := firstLine(m.Text); !seen[t] {
+				seen[t] = true
+				fmt.Fprintln(c.stdout, "  avert.  "+t)
+			}
+		}
+	}
+	if r.Errors == 0 {
+		fmt.Fprintln(c.stdout, "\nAucune erreur.")
+	}
+}
+
+func firstLine(s string) string {
+	l, _, _ := strings.Cut(s, "\n")
+	if len(l) > 300 {
+		l = l[:300] + "…"
+	}
+	return l
 }

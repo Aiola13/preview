@@ -421,6 +421,8 @@ func (d *Daemon) remove(ctx context.Context, p *store.Preview) error {
 	_ = os.Remove(d.logPath(p))
 	_ = os.Remove(d.logPath(p) + ".1")
 	_ = os.RemoveAll(filepath.Join(d.buildsDir, p.Label))
+	d.run.Stop(ctx, checkUnit(p))
+	_ = os.RemoveAll(filepath.Join(d.checksDir, p.Label))
 	if err := d.store.DeleteBuilds(p.Path); err != nil {
 		return err
 	}
@@ -530,6 +532,7 @@ func (d *Daemon) routes() http.Handler {
 	mux.HandleFunc("POST /ls", d.handle(d.ls))
 	mux.HandleFunc("POST /gc", d.handle(d.gc))
 	mux.HandleFunc("POST /clean", d.handle(d.clean))
+	mux.HandleFunc("POST /check", d.handle(d.check))
 	mux.HandleFunc("GET /logs", d.logs)
 	return mux
 }

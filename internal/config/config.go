@@ -52,6 +52,13 @@ type Config struct {
 	Build         string   `yaml:"build"`
 	Output        []string `yaml:"output"`
 	Timeout       Duration `yaml:"timeout"`
+	Check         Check    `yaml:"check"`
+}
+
+// Check : réglages de preview check.
+type Check struct {
+	Paths  []string `yaml:"paths"`  // pages à ouvrir, "/" par défaut
+	Ignore []string `yaml:"ignore"` // erreurs à ignorer : texte contenu dans le message ou l'URL
 }
 
 var (
@@ -156,6 +163,11 @@ func (c *Config) validate() error {
 	}
 	if !memoryRe.MatchString(c.Memory) {
 		errs = append(errs, fmt.Sprintf("memory invalide %q (exemples : 512M, 2G)", c.Memory))
+	}
+	for _, s := range c.Check.Paths {
+		if !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") {
+			errs = append(errs, fmt.Sprintf("check.paths %q doit commencer par un seul /", s))
+		}
 	}
 	if c.CPU < 0.1 || c.CPU > 64 {
 		errs = append(errs, fmt.Sprintf("cpu invalide %g : nombre de cœurs entre 0.1 et 64 (exemples : 0.5, 2)", c.CPU))

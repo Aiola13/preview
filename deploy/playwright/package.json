@@ -1,0 +1,8 @@
+{
+  "name": "preview-check",
+  "private": true,
+  "description": "Playwright pour preview check. Le navigateur est le paquet Debian chromium-headless-shell.",
+  "dependencies": {
+    "playwright-core": "1.66.0"
+  }
+}

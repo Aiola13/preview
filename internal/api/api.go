@@ -14,8 +14,9 @@ type Request struct {
 	Setup   bool   `json:"setup,omitempty"` // reload --setup
 	PathEnv string `json:"path_env,omitempty"`
 
-	Apply     bool `json:"apply,omitempty"`      // clean : supprimer vraiment
-	GraceDays *int `json:"grace_days,omitempty"` // clean : délai des worktrees, en jours
+	Paths     []string `json:"paths,omitempty"`      // check : pages à ouvrir
+	Apply     bool     `json:"apply,omitempty"`      // clean : supprimer vraiment
+	GraceDays *int     `json:"grace_days,omitempty"` // clean : délai des worktrees, en jours
 }
 
 // CleanItem : une chose que le nettoyage supprime, ou garde et pourquoi.
@@ -25,6 +26,34 @@ type CleanItem struct {
 	Reason string `json:"reason"`
 	Size   int64  `json:"size"`
 	Error  string `json:"error,omitempty"` // échec de la suppression
+}
+
+// CheckMsg : une erreur ou un avertissement relevé par preview check.
+type CheckMsg struct {
+	Kind string `json:"kind"` // console, exception, réseau, http, navigation
+	Text string `json:"text"`
+	URL  string `json:"url,omitempty"`
+}
+
+type CheckPage struct {
+	Path       string      `json:"path"`
+	Viewport   string      `json:"viewport"` // ordinateur ou mobile
+	Width      int         `json:"width"`
+	Height     int         `json:"height"`
+	Status     int         `json:"status"` // code HTTP de la page
+	Title      string      `json:"title"`
+	Screenshot string      `json:"screenshot"` // chemin du PNG sur le VPS
+	Errors     []*CheckMsg `json:"errors"`
+	Warnings   []*CheckMsg `json:"warnings"`
+}
+
+type CheckReport struct {
+	ID       string       `json:"id"`
+	URL      string       `json:"url"`
+	Dir      string       `json:"dir"`
+	Errors   int          `json:"errors"`
+	Warnings int          `json:"warnings"`
+	Pages    []*CheckPage `json:"pages"`
 }
 
 type CleanReport struct {
@@ -81,6 +110,7 @@ type Response struct {
 	Previews []*Preview   `json:"previews,omitempty"`
 	Removed  []string     `json:"removed,omitempty"`
 	Clean    *CleanReport `json:"clean,omitempty"`
+	Check    *CheckReport `json:"check,omitempty"`
 }
 
 func runtimeDir() string {

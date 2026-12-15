@@ -153,3 +153,21 @@ et aucun verrou (`git worktree lock` pour en protéger un). La suppression
 passe par `git worktree remove` sans `--force` ; la branche reste. Les images
 Podman citées par aucun `preview.yml` connu partent aussi, y compris celles
 téléchargées à la main par `dev`.
+
+## Vérifier une page : `preview check`
+
+    preview check                       # ouvre / en 1440x900 puis en mobile 390x844
+    preview check --path /login --json  # autre page, sortie pour les agents
+
+Captures pleine page et erreurs (console, exceptions, requêtes en échec,
+HTTP 400 ou plus), code de sortie 1 s'il y en a. Les captures sont dans
+`~/.local/state/preview/checks/<id>/` (les 5 dernières vérifications).
+Dans `preview.yml` :
+
+    check:
+      paths: [/, /login]
+      ignore: [favicon.ico]           # texte contenu dans le message ou l'URL
+
+Installation : `sudo deploy/install.sh playwright` (compris dans `all`).
+Note : le serveur de dev de Vite répond 200 avec index.html pour un fichier
+absent ; ces erreurs-là n'apparaissent pas comme des 404.
