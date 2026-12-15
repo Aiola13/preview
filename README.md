@@ -3,18 +3,22 @@
 Transforme un worktree Git en quelque chose de testable : une URL pour un projet
 web, un fichier à télécharger pour un projet compilé.
 
-## Construire et installer
+## Installer
 
-En tant que `dev` :
+En root, depuis le dépôt (qui doit appartenir à `dev`) :
 
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/preview ./cmd/preview
+    deploy/install.sh all            # WireGuard, Podman, Go, build, config, service, check
+    deploy/install.sh wg-add pc      # un fichier .conf par appareil
+    deploy/install.sh check          # vérifie tout, sans rien modifier
 
-Puis, en root, une fois (relançable) :
+Chaque commande est relançable sans casse : les clés WireGuard, la config et
+les previews en cours ne bougent pas, et le service n'est relancé que si le
+binaire ou l'unité ont changé. `deploy/install.sh` sans argument liste les
+commandes. `harden` coupe LLMNR et mDNS (non lancé par défaut).
 
-    deploy/install.sh daemon      # linger pour dev, service systemd preview
+Puis, en tant que `dev`, le mot de passe de l'interface : `preview password`.
 
-Après une recompilation : `sudo systemctl restart preview`. Les previews
-continuent de tourner pendant le redémarrage du daemon.
+Après une modification du code : `deploy/install.sh build`.
 
 ## Utilisation
 

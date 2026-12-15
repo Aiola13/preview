@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
-# preview : partie du VPS qui demande les droits root. Relançable sans casse.
+# preview : installation du VPS. Tout ce qui demande root est ici.
+# Chaque commande est relançable sans casse : elle ne refait que ce qui manque
+# et ne touche ni aux clés WireGuard ni aux previews en cours.
 #
-#   sudo deploy/install.sh wg-setup          installe WireGuard (wg0, 10.77.0.1/24, 51820/udp)
+#   sudo deploy/install.sh all [--harden]    tout, dans l'ordre ci-dessous, puis check
+#   sudo deploy/install.sh wg-setup          utilisateur dev, WireGuard (wg0, 10.77.0.1/24, 51820/udp)
+#   sudo deploy/install.sh podman            Podman sans root pour les builds artifact
+#   sudo deploy/install.sh go                Go pour dev, dans ~/.local/go (somme SHA-256 vérifiée)
+#   sudo deploy/install.sh build             compile preview en tant que dev, dans ~/.local/bin
+#   sudo deploy/install.sh config            config du daemon par défaut, si absente
+#   sudo deploy/install.sh daemon            linger pour dev et service systemd preview
+#   sudo deploy/install.sh harden            coupe LLMNR et mDNS de systemd-resolved
+#   sudo deploy/install.sh check             vérifie l'installation, sans rien modifier
 #   sudo deploy/install.sh wg-add <nom>      ajoute un appareil, écrit ~/wireguard-clients/<nom>.conf
 #   sudo deploy/install.sh wg-remove <nom>   retire un appareil sans couper les autres
 #   sudo deploy/install.sh wg-list           appareils connus et dernier échange
-#   sudo deploy/install.sh daemon            linger pour dev et service systemd preview
-#   sudo deploy/install.sh podman            Podman sans root pour les builds artifact
 #
 # Les fichiers clients vont dans le dossier de l'utilisateur SSH : $CLIENT_USER,
 # par défaut celui qui a lancé sudo, sinon root.
@@ -20,6 +28,8 @@ WG_PORT=51820
 ENDPOINT_HOST=vps.example.org
 CLIENT_USER=${CLIENT_USER:-${SUDO_USER:-root}}
 DEV_USER=dev
+GO_VERSION=1.27.5
+REPO=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 
 die() { echo "erreur : $*" >&2; exit 1; }
 
@@ -47,6 +57,19 @@ has_peer() {
 wg_up() {
   wg show "$WG_IF" >/dev/null 2>&1
 }
+
+dev_home() { getent passwd "$DEV_USER" | cut -d: -f6; }
+
+# as_dev lance une commande en tant que dev, avec son environnement de session.
+as_dev() {
+  local uid home
+  uid=$(id -u "$DEV_USER")
+  home=$(dev_home)
+  (cd "$home" && runuser -u "$DEV_USER" -- env HOME="$home" USER="$DEV_USER" XDG_RUNTIME_DIR="/run/user/$uid" \
+    PATH="$home/.local/go/bin:$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@")
+}
+
+need_dev() { id "$DEV_USER" >/dev/null 2>&1 || die "l'utilisateur $DEV_USER n'existe pas : lance d'abord wg-setup"; }
 
 cmd_wg_setup() {
   export DEBIAN_FRONTEND=noninteractive
@@ -181,7 +204,7 @@ cmd_daemon() {
   uid=$(id -u "$DEV_USER")
   home=$(getent passwd "$DEV_USER" | cut -d: -f6)
   bin=$home/.local/bin/preview
-  [ -x "$bin" ] || die "$bin absent : compile-le d'abord en tant que $DEV_USER (go build -o ~/.local/bin/preview ./cmd/preview)"
+  [ -x "$bin" ] || die "$bin absent : lance d'abord build"
 
   # Le gestionnaire systemd de dev tourne sans session ouverte : les previews
   # (systemd-run --user) survivent à la déconnexion et redémarrent avec le VPS.
@@ -230,39 +253,197 @@ PrivateTmp=yes
 [Install]
 WantedBy=multi-user.target
 EOF
+  local changed=0
   if ! cmp -s "$tmp" "$unit"; then
     install -m 644 "$tmp" "$unit"
     systemctl daemon-reload
     echo "$unit écrit"
+    changed=1
   fi
   rm -f "$tmp"
-  systemctl enable preview.service
-  systemctl restart preview.service
+  systemctl enable --quiet preview.service
+  if [ $changed = 1 ] || ! systemctl is-active --quiet preview.service; then
+    systemctl restart preview.service
+  fi
   sleep 1
   systemctl is-active preview.service >/dev/null || { journalctl -u preview.service -n 20 --no-pager; die "preview.service ne démarre pas"; }
   echo "preview.service actif (socket /run/user/$uid/preview.sock)"
 }
 
 cmd_podman() {
-  id "$DEV_USER" >/dev/null 2>&1 || die "l'utilisateur $DEV_USER n'existe pas : lance d'abord wg-setup"
-  local uid
-  uid=$(id -u "$DEV_USER")
+  need_dev
   # Podman sans root. dev n'entre dans aucun groupe docker ou podman.
   DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
     podman crun passt uidmap catatonit
   # Plages d'UID et de GID pour les conteneurs de dev.
   grep -q "^$DEV_USER:" /etc/subuid || die "pas de plage subuid pour $DEV_USER"
   grep -q "^$DEV_USER:" /etc/subgid || die "pas de plage subgid pour $DEV_USER"
-  runuser -u "$DEV_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" HOME="$(getent passwd "$DEV_USER" | cut -d: -f6)" \
-    sh -c 'cd && podman system migrate && podman info --format "podman {{.Version.Version}}, cgroups {{.Host.CgroupsVersion}}, stockage {{.Store.GraphDriverName}}, réseau {{.Host.NetworkBackend}}, rootless {{.Host.Security.Rootless}}"'
+  # migrate arrête les conteneurs en cours : seulement à la première installation.
+  local marker
+  marker="$(dev_home)/.local/share/containers/.preview-migrated"
+  if [ ! -f "$marker" ]; then
+    as_dev podman system migrate
+    as_dev sh -c "mkdir -p \"\$(dirname '$marker')\" && touch '$marker'"
+  fi
+  as_dev podman info --format "podman {{.Version.Version}}, cgroups {{.Host.CgroupsVersion}}, stockage {{.Store.GraphDriverName}}, réseau {{.Host.NetworkBackend}}, rootless {{.Host.Security.Rootless}}"
+}
+
+cmd_go() {
+  need_dev
+  local home goroot arch file sum
+  home=$(dev_home)
+  goroot=$home/.local/go
+  if [ -x "$goroot/bin/go" ] && as_dev "$goroot/bin/go" version | grep -q "go$GO_VERSION "; then
+    echo "Go $GO_VERSION déjà installé"
+    return 0
+  fi
+  case "$(dpkg --print-architecture)" in
+    arm64) arch=arm64 ;;
+    amd64) arch=amd64 ;;
+    *) die "architecture non prise en charge : $(dpkg --print-architecture)" ;;
+  esac
+  file=go$GO_VERSION.linux-$arch.tar.gz
+  sum=$(curl -fsS 'https://go.dev/dl/?mode=json&include=all' | python3 -I -c \
+    "import json,sys; print(next(f['sha256'] for r in json.load(sys.stdin) for f in r['files'] if f['filename']=='$file'))") \
+    || die "somme SHA-256 de $file introuvable"
+  as_dev sh -c "set -e; mkdir -p ~/.cache/dl ~/.local; cd ~/.cache/dl
+    curl -fsSLo '$file' 'https://go.dev/dl/$file'
+    echo '$sum  $file' | sha256sum -c --quiet -
+    rm -rf ~/.local/go.new && mkdir ~/.local/go.new && tar -C ~/.local/go.new --strip-components=1 -xzf '$file'
+    rm -rf ~/.local/go && mv ~/.local/go.new ~/.local/go && rm '$file'"
+  echo "Go $GO_VERSION installé dans $goroot"
+}
+
+# build compile le dépôt en tant que dev. Le service n'est relancé que si le
+# binaire a changé ; les previews continuent de tourner pendant ce temps.
+cmd_build() {
+  need_dev
+  local bin
+  bin="$(dev_home)/.local/bin/preview"
+  [ "$(stat -c %U "$REPO")" = "$DEV_USER" ] || die "$REPO doit appartenir à $DEV_USER"
+  as_dev sh -c "set -e; cd '$REPO'; mkdir -p ~/.local/bin
+    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ~/.local/bin/preview.new ./cmd/preview"
+  if cmp -s "$bin.new" "$bin"; then
+    rm -f "$bin.new"
+    echo "preview déjà à jour"
+    return 0
+  fi
+  mv "$bin.new" "$bin"
+  echo "preview compilé : $bin"
+  if systemctl is-active --quiet preview.service; then
+    systemctl restart preview.service
+    echo "preview.service relancé (les previews continuent de tourner)"
+  fi
+}
+
+cmd_config() {
+  need_dev
+  local cfg
+  cfg="$(dev_home)/.config/preview/config.yml"
+  if [ -f "$cfg" ]; then
+    echo "$cfg existe déjà : inchangé"
+    return 0
+  fi
+  as_dev sh -c "mkdir -p ~/.config/preview && chmod 700 ~/.config/preview && cat > '$cfg'" <<EOF
+# Configuration du daemon preview.
+mode: wireguard               # local, wireguard (domain : plus tard)
+listen_ip: $WG_NET.1          # le proxy n'écoute que sur l'IP WireGuard
+http_port: 80
+base_domain: ${WG_NET//./-}-1.nip.io
+addressing: host              # port si le réseau refuse nip.io : http://$WG_NET.1:<port>
+allow_net: $WG_NET.0/24
+ui_port: 4000
+EOF
+  echo "$cfg écrit"
+}
+
+# harden coupe LLMNR et mDNS : systemd-resolved les écoute sur toutes les
+# interfaces, IP publique comprise (port 5355).
+cmd_harden() {
+  local f=/etc/systemd/resolved.conf.d/preview.conf tmp
+  tmp=$(mktemp)
+  printf '# Géré par preview/deploy/install.sh\n[Resolve]\nLLMNR=no\nMulticastDNS=no\n' > "$tmp"
+  if cmp -s "$tmp" "$f"; then
+    rm -f "$tmp"
+    echo "LLMNR et mDNS déjà coupés"
+    return 0
+  fi
+  install -d /etc/systemd/resolved.conf.d
+  install -m 644 "$tmp" "$f"
+  rm -f "$tmp"
+  systemctl restart systemd-resolved
+  echo "LLMNR et mDNS coupés ($f)"
+}
+
+# check vérifie l'installation sans rien modifier. Code de sortie non nul au moindre problème.
+cmd_check() {
+  local bad=0 uid
+  ok() { printf '  ok      %s\n' "$*"; }
+  ko() { printf '  ÉCHEC   %s\n' "$*"; bad=1; }
+  uid=$(id -u "$DEV_USER" 2>/dev/null) || { ko "utilisateur $DEV_USER absent"; return 1; }
+  echo "Services"
+  for u in "wg-quick@$WG_IF" preview systemd-resolved; do
+    if systemctl is-active --quiet "$u"; then ok "$u actif"; else ko "$u inactif"; fi
+    if [ "$u" != systemd-resolved ]; then
+      systemctl is-enabled --quiet "$u" && ok "$u lancé au démarrage" || ko "$u pas lancé au démarrage"
+    fi
+  done
+  [ "$(loginctl show-user "$DEV_USER" -p Linger --value 2>/dev/null)" = yes ] && ok "linger pour $DEV_USER" || ko "linger absent pour $DEV_USER"
+  id -nG "$DEV_USER" | grep -qwE 'sudo|docker|podman|wheel|adm' && ko "$DEV_USER est dans un groupe privilégié" || ok "$DEV_USER sans groupe privilégié"
+
+  echo "Réseau"
+  ip -4 addr show "$WG_IF" 2>/dev/null | grep -q "inet $WG_NET.1/24" && ok "$WG_IF en $WG_NET.1/24" || ko "$WG_IF sans $WG_NET.1/24"
+  [ "$(sysctl -n net.ipv4.ip_forward)" = 0 ] && ok "routage IPv4 désactivé" || ko "routage IPv4 activé"
+  ss -tlnH "( sport = :80 )" | grep -q "$WG_NET.1:80" && ok "proxy sur $WG_NET.1:80" || ko "proxy absent de $WG_NET.1:80"
+  # Tout ce qui écoute ailleurs que sur localhost ou l'IP WireGuard.
+  local public
+  public=$(ss -tulnH | awk '{print $1, $5}' | grep -vE " (127\.|\[::1\]|$WG_NET\.1:|\[fe80)" |
+    grep -vE "^tcp .*:22$|^udp .*:$WG_PORT$|^udp .*:68$" | sort -u)
+  # LLMNR (5355, systemd-resolved) est laissé actif par choix : le groupe de
+  # sécurité Scaleway doit le bloquer. harden le coupe.
+  if echo "$public" | grep -q ":5355$"; then
+    printf '  ATTENTION LLMNR écoute sur les IP publiques (5355) : le groupe de sécurité doit le bloquer, ou lance harden\n'
+    public=$(echo "$public" | grep -v ":5355$" || true)
+  fi
+  if [ -z "$public" ]; then ok "rien d'autre que SSH (22/tcp) et WireGuard ($WG_PORT/udp) sur les IP publiques"
+  else ko "écoute aussi sur les IP publiques : $(echo "$public" | tr '\n' ' ')"; fi
+
+  echo "Daemon"
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' -m 3 -H "Host: 127.0.0.1:4000" http://127.0.0.1:4000/ || true)
+  [ "$code" = 200 ] && ok "interface web répond sur 127.0.0.1:4000" || ko "interface web : HTTP $code"
+  [ -f "$(dev_home)/.config/preview/ui-password" ] && ok "mot de passe de l'interface défini" || ko "pas de mot de passe : lance preview password"
+  as_dev preview ls >/dev/null 2>&1 && ok "preview ls répond" || ko "preview ls ne répond pas"
+  as_dev preview ls 2>/dev/null | sed 's/^/          /'
+  [ $bad = 0 ] && echo "Tout est en ordre." || echo "Des vérifications ont échoué."
+  return $bad
+}
+
+cmd_all() {
+  local harden=0
+  [ "${1:-}" = --harden ] && harden=1
+  echo "== WireGuard et utilisateur $DEV_USER"; cmd_wg_setup
+  echo "== Podman";  cmd_podman
+  echo "== Go";      cmd_go
+  echo "== preview"; cmd_build
+  echo "== Config";  cmd_config
+  echo "== Service"; cmd_daemon
+  if [ $harden = 1 ]; then echo "== LLMNR"; cmd_harden; fi
+  echo "== Vérification"; cmd_check
 }
 
 case "${1:-}" in
+  all)       cmd_all "${2:-}" ;;
+  go)        cmd_go ;;
+  build)     cmd_build ;;
+  config)    cmd_config ;;
+  harden)    cmd_harden ;;
+  check)     cmd_check ;;
   daemon)    cmd_daemon ;;
   podman)    cmd_podman ;;
   wg-setup)  cmd_wg_setup ;;
   wg-add)    cmd_wg_add "${2:-}" ;;
   wg-remove) cmd_wg_remove "${2:-}" ;;
   wg-list)   cmd_wg_list ;;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
