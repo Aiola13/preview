@@ -99,3 +99,19 @@ Configuration du daemon : `~/.config/preview/config.yml`.
   GET doit porter l'Origin de l'interface.
 - Actions possibles : relancer, arrêter (port et adresse restent réservés),
   télécharger un fichier de build par un lien à usage unique valable 60 s.
+
+## Nettoyage et inactivité
+
+Le daemon vérifie chaque minute :
+- les previews dont le worktree a disparu : supprimées, port, adresse,
+  process, journaux et builds libérés ;
+- les previews web sans requête ni relance depuis `idle_stop` : arrêtées. Elles
+  gardent leur port et leur adresse ; `preview up` ou le bouton Démarrer de
+  l'interface les relancent.
+
+Une fois par jour, il retire les images Podman sans étiquette.
+
+## Agents
+
+Voir [integrations/](integrations/README.md) : commande `/preview` pour Claude
+Code, bloc `AGENTS.md`, T3 Code et hook de fin de tour facultatif.

@@ -93,6 +93,7 @@ func Run() error {
 		d.pub = px
 	}
 	go d.flushActivity(ctx)
+	go d.janitor(ctx)
 	d.uiPort = dc.UIPort
 	if err := d.startUI(ctx); err != nil {
 		return fmt.Errorf("interface web : %w", err)

@@ -333,18 +333,7 @@ func (u *ui) stop(w http.ResponseWriter, r *http.Request) {
 	unlock := u.d.lock(p.Path)
 	defer unlock()
 	ctx := r.Context()
-	u.d.run.Stop(ctx, runUnit(p))
-	u.d.run.Stop(ctx, setupUnit(p))
-	u.d.run.Stop(ctx, buildUnit(p))
-	if p.Type == config.TypeArtifact {
-		u.d.removeContainer(p)
-	}
-	if p.State != "built" {
-		p.State = "stopped"
-	}
-	p.Desired = "stopped"
-	u.d.logLine(p, "arrêtée depuis l'interface")
-	if err := u.d.store.Save(p); err != nil {
+	if err := u.d.stopPreview(ctx, p, "arrêtée depuis l'interface"); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
