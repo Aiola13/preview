@@ -1,240 +1,808 @@
 "use strict";
-// Interface preview, sans framework. Le jeton de session vit seulement dans
-// cette variable : ni cookie ni localStorage, une page de preview ne peut pas
-// le lire. Recharger la page demande de se reconnecter.
-let token = null;
-let current = null;      // identifiant affiché dans le détail
-let logAbort = null;     // flux de logs en cours
-let timer = null;
+// Interface preview, sans framework ni ressource externe.
+//
+// Sécurité : le jeton de session vit seulement dans S.token. Ni cookie ni
+// stockage du navigateur : une page de preview, servie sur le même site, ne
+// peut pas le lire. Recharger la page demande de se reconnecter. Seul le
+// thème choisi est gardé dans localStorage.
+(function () {
+  const S = {
+    token: null,
+    list: null,        // dernière liste reçue ; null tant que rien n'est chargé
+    loadError: null,   // erreur du dernier chargement (le daemon a répondu)
+    offline: false,    // le daemon ne répond plus du tout
+    current: null,     // identifiant affiché dans le détail
+    key: "",           // empreinte du dernier rendu, pour ne pas reconstruire pour rien
+    timer: null,
+    log: null,         // journal suivi dans le détail
+    loginMessage: null,
+    openOff: false,
+  };
 
-const $ = (id) => document.getElementById(id);
-
-function el(tag, attrs, ...children) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs || {})) {
-    if (k === "class") e.className = v;
-    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
-    else e.setAttribute(k, v);
-  }
-  for (const c of children) if (c != null) e.append(c);
-  return e;
-}
-
-async function api(method, path, body) {
-  const headers = {};
-  if (token) headers.Authorization = "Bearer " + token;
-  if (body) headers["Content-Type"] = "application/json";
-  const r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: "no-store" });
-  if (r.status === 401 && path !== "/api/login") {
-    logout("Session expirée : reconnecte-toi.");
-    throw new Error("connexion requise");
-  }
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || r.statusText);
-  return data;
-}
-
-// ---- formats ----
-function human(b) {
-  if (!b || b <= 0) return "-";
-  if (b >= 1 << 30) return (b / (1 << 30)).toFixed(1) + " Go";
-  if (b >= 1 << 20) return Math.round(b / (1 << 20)) + " Mo";
-  return Math.max(1, Math.round(b / 1024)) + " Ko";
-}
-function ago(s) {
-  const t = new Date(s).getTime();
-  if (!t || t < 0) return "-";
-  const d = (Date.now() - t) / 1000;
-  if (d < 60) return "à l'instant";
-  if (d < 3600) return "il y a " + Math.floor(d / 60) + " min";
-  if (d < 172800) return "il y a " + Math.floor(d / 3600) + " h";
-  return "il y a " + Math.floor(d / 86400) + " j";
-}
-function when(s) {
-  return new Date(s).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
-}
-const labels = { running: "en ligne", starting: "démarrage", setup: "installation", failed: "en échec",
-  stopped: "arrêtée", building: "compilation", built: "compilée" };
-function stateBadge(s) { return el("span", { class: "state " + s }, labels[s] || s); }
-
-// ---- vues ----
-function show(id) {
-  for (const s of ["login", "list", "detail"]) $(s).hidden = s !== id;
-  $("logout").hidden = !token;
-}
-
-function logout(msg) {
-  if (token) api("POST", "/api/logout").catch(() => {});
-  token = null;
-  stopLogs();
-  clearInterval(timer);
-  $("login-error").textContent = msg || "";
-  show("login");
-  $("password").focus();
-}
-
-async function route() {
-  if (!token) return logout();
-  stopLogs();
-  const m = location.hash.match(/^#\/p\/([a-z0-9-]+)$/);
-  current = m ? m[1] : null;
-  if (current) {
-    show("detail");
-    $("d-logs").textContent = "";
-    $("d-msg").textContent = "";
-    await refreshDetail();
-    startLogs();
-  } else {
-    show("list");
-    await refreshList();
-  }
-}
-
-async function refreshList() {
-  let ps;
-  try { ps = await api("GET", "/api/previews"); } catch { return; }
-  const box = $("projects");
-  box.replaceChildren();
-  $("list-empty").hidden = ps.length > 0;
-  const groups = new Map();
-  for (const p of ps) {
-    if (!groups.has(p.project)) groups.set(p.project, []);
-    groups.get(p.project).push(p);
-  }
-  for (const [project, items] of groups) {
-    box.append(el("h2", { class: "project" }, project));
-    const card = el("div", { class: "card" });
-    for (const p of items) {
-      const meta = [p.type, p.memory_bytes ? human(p.memory_bytes) : null, ago(p.last_activity)].filter(Boolean).join(" · ");
-      const row = el("a", { class: "row", href: "#/p/" + p.id },
-        el("span", { class: "branch" }, p.branch),
-        stateBadge(p.state),
-        el("span", { class: "meta" }, meta));
-      if (p.type === "web" && p.url) row.append(el("span", { class: "url" }, p.url));
-      if (p.type === "artifact" && p.builds && p.builds.length)
-        row.append(el("span", { class: "url" }, "dernier build : " + p.builds[0].status + ", " + when(p.builds[0].started_at)));
-      card.append(row);
+  // ---- outils ----
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  function el(tag, attrs, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k === "class") e.className = v;
+      else if (k === "text") e.textContent = v;
+      else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v === true ? "" : v);
     }
-    box.append(card);
+    for (const c of kids.flat()) if (c != null && c !== false) e.append(c);
+    return e;
   }
-}
+  const human = (b) => !b || b <= 0 ? "-" : b >= 1 << 30 ? (b / (1 << 30)).toFixed(1).replace(".", ",") + " Go"
+    : b >= 1 << 20 ? (b / (1 << 20)).toFixed(1).replace(".", ",") + " Mo" : Math.max(1, Math.round(b / 1024)) + " Ko";
+  function ago(s) {
+    const t = new Date(s).getTime();
+    if (!t || t < 0) return "";
+    const d = (Date.now() - t) / 1000;
+    if (d < 60) return "à l'instant";
+    if (d < 3600) return "il y a " + Math.floor(d / 60) + " min";
+    if (d < 172800) return "il y a " + Math.floor(d / 3600) + " h";
+    return "il y a " + Math.floor(d / 86400) + " j";
+  }
+  const when = (s) => new Date(s).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const short = (u) => (u || "").replace(/^https?:\/\//, "");
+  const plural = (n, w) => n + " " + w + (n > 1 ? "s" : "");
 
-async function refreshDetail() {
-  if (!current) return;
-  let p;
-  try { p = await api("GET", "/api/previews/" + current); }
-  catch (e) { $("d-error").textContent = e.message; return; }
-  $("d-id").textContent = p.id;
-  $("d-state").replaceWith(Object.assign(stateBadge(p.state), { id: "d-state" }));
-  const info = $("d-info");
-  info.replaceChildren();
-  const add = (k, v) => { if (v) info.append(el("dt", null, k), el("dd", null, v)); };
-  add("projet", p.project);
-  add("branche", p.branch);
-  add("type", p.type);
-  if (p.memory_bytes) add("mémoire", human(p.memory_bytes) + " / " + human(p.memory_max));
-  if (p.cpu_limit) add("cpu", Math.round(p.cpu_percent || 0) + " % / " + p.cpu_limit + " cœurs");
-  add("activité", ago(p.last_activity));
-  add("dossier", p.path);
-  $("d-error").textContent = p.last_error || "";
-  const open = $("d-open");
-  open.hidden = !(p.type === "web" && p.url && p.state === "running");
-  if (p.url) open.href = p.url;
-  $("d-reload").textContent = p.type === "artifact" ? "Recompiler" : (p.state === "running" ? "Relancer" : "Démarrer");
-  renderBuilds(p);
-}
+  const icons = {
+    search: "M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15Zm5.3-2.2L21 21",
+    copy: "M9 9h10v12H9zM5 15H4V3h12v1",
+    check: "M5 12.5l4.5 4.5L19 7.5",
+    more: "M5 12h.01M12 12h.01M19 12h.01",
+    back: "M15 5l-7 7 7 7",
+    open: "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5",
+    pause: "M8 5v14M16 5v14",
+    play: "M7 5l12 7-12 7z",
+    download: "M12 4v11M7 10l5 5 5-5M5 20h14",
+    reload: "M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5",
+    stop: "M7 7h10v10H7z",
+    sun: "M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10ZM12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4",
+    moon: "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z",
+    auto: "M12 3a9 9 0 1 0 0 18V3Z M12 3a9 9 0 0 1 0 18",
+    qr: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 18h2v2h-2zM14 18h2M18 14h2",
+    alert: "M12 8v5M12 16.5h.01M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z",
+    off: "M3 3l18 18M8.5 8.6A5 5 0 0 0 12 17M15.4 15.4A5 5 0 0 0 8.6 8.5M5 12a7 7 0 0 1 2-4.9M19 12a7 7 0 0 1-1 3.6",
+    file: "M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8zM14 3v5h5",
+    x: "M6 6l12 12M18 6 6 18",
+    logout: "M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 16l-4-4 4-4M6 12h10",
+    eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
+  };
+  function icon(name, size) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    for (const [k, v] of Object.entries({ viewBox: "0 0 24 24", width: size || 20, height: size || 20, "aria-hidden": "true", class: "icon" })) svg.setAttribute(k, v);
+    const p = document.createElementNS(ns, "path");
+    for (const [k, v] of Object.entries({ d: icons[name], fill: "none", stroke: "currentColor", "stroke-width": "1.75", "stroke-linecap": "round", "stroke-linejoin": "round" })) p.setAttribute(k, v);
+    svg.append(p);
+    return svg;
+  }
 
-function renderBuilds(p) {
-  const box = $("d-builds");
-  box.hidden = p.type !== "artifact";
-  const list = $("d-builds-list");
-  list.replaceChildren();
-  if (box.hidden) return;
-  if (!p.builds || !p.builds.length) { list.append(el("p", { class: "muted" }, "Aucun build.")); return; }
-  for (const b of p.builds) {
-    const head = el("div", { class: "head" }, when(b.started_at) + " · commit " + b.commit + " · " +
-      (b.duration_ms / 1000).toFixed(1) + " s · ", stateBadge(b.status === "ok" ? "built" : "failed"));
-    const files = el("div", { class: "files" });
-    for (const f of b.files || []) {
-      files.append(el("div", { class: "file" },
-        el("span", null, f.name + " (" + human(f.size) + ")"),
-        el("button", { onclick: () => download(p.id, b.id, f.name) }, "Télécharger")));
+  // Copie : l'API du presse-papiers n'existe qu'en https ; en http, on passe
+  // par une zone de texte invisible et execCommand.
+  async function copy(text) {
+    if (window.isSecureContext && navigator.clipboard) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* autre voie */ }
     }
-    if (b.error) files.append(el("p", { class: "error" }, b.error));
-    list.append(el("div", { class: "build" }, head, files));
+    const ta = el("textarea", { class: "copy-ta", readonly: true, "aria-hidden": "true" });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
   }
-}
 
-async function download(id, build, file) {
-  try {
-    const r = await api("POST", "/api/previews/" + id + "/builds/" + encodeURIComponent(build) + "/" + encodeURIComponent(file));
-    location.assign(r.url);
-  } catch (e) { $("d-msg").textContent = e.message; }
-}
-
-async function action(kind) {
-  const btn = kind === "stop" ? $("d-stop") : $("d-reload");
-  if (kind === "stop" && !confirm("Arrêter " + current + " ?")) return;
-  btn.disabled = true;
-  try {
-    await api("POST", "/api/previews/" + current + "/" + kind);
-    $("d-msg").textContent = kind === "stop" ? "Arrêtée." : "Relance demandée : suis le journal.";
-    if (kind === "reload") { stopLogs(); $("d-logs").textContent = ""; setTimeout(startLogs, 500); }
-  } catch (e) { $("d-msg").textContent = e.message; }
-  btn.disabled = false;
-  refreshDetail();
-}
-
-// ---- journal en direct : fetch en flux, pour pouvoir envoyer le jeton ----
-function stopLogs() { if (logAbort) { logAbort.abort(); logAbort = null; } }
-
-async function startLogs() {
-  stopLogs();
-  if (!current) return;
-  const ctrl = new AbortController();
-  logAbort = ctrl;
-  const pre = $("d-logs");
-  const follow = $("d-follow").checked;
-  try {
-    const r = await fetch("/api/previews/" + current + "/logs" + (follow ? "?follow=1" : ""),
-      { headers: { Authorization: "Bearer " + token }, signal: ctrl.signal, cache: "no-store" });
-    if (!r.ok) { pre.textContent = "journal indisponible (" + r.status + ")"; return; }
-    const reader = r.body.getReader();
-    const dec = new TextDecoder();
-    pre.textContent = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
-      pre.append(dec.decode(value, { stream: true }));
-      if (pre.textContent.length > 400000) pre.textContent = pre.textContent.slice(-300000);
-      if (stick) pre.scrollTop = pre.scrollHeight;
-    }
-  } catch (e) {
-    if (e.name !== "AbortError") pre.append("\n[journal interrompu : " + e.message + "]\n");
+  const fold = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+  const matches = (hay, q) => { const h = fold(hay); return fold(q).split(/\s+/).filter(Boolean).every((w) => h.includes(w)); };
+  function highlight(text, q) {
+    const frag = document.createDocumentFragment();
+    const words = fold(q || "").split(/\s+/).filter(Boolean);
+    if (!words.length) { frag.append(text); return frag; }
+    const ft = fold(text), marks = [];
+    for (const w of words) { let i = ft.indexOf(w); while (i >= 0) { marks.push([i, i + w.length]); i = ft.indexOf(w, i + w.length); } }
+    marks.sort((a, b) => a[0] - b[0]);
+    let pos = 0;
+    for (const [a, b] of marks) { if (a < pos) continue; frag.append(text.slice(pos, a), el("mark", { text: text.slice(a, b) })); pos = b; }
+    frag.append(text.slice(pos));
+    return frag;
   }
-}
 
-// ---- démarrage ----
-document.addEventListener("DOMContentLoaded", () => {
-  $("login-form").addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    $("login-error").textContent = "";
+  function theme(mode) {
+    document.documentElement.dataset.theme = mode;
+    try { localStorage.setItem("preview-theme", mode); } catch (e) { /* navigation privée */ }
+  }
+  try { const t = localStorage.getItem("preview-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) { /* rien */ }
+
+  // ---- états ----
+  const states = {
+    failed:   { text: "En échec",      group: "todo", tone: "bad" },
+    running:  { text: "En ligne",      group: "live", tone: "ok" },
+    built:    { text: "Compilée",      group: "live", tone: "ok" },
+    starting: { text: "Démarrage…",    group: "live", tone: "busy" },
+    setup:    { text: "Installation…", group: "live", tone: "busy" },
+    building: { text: "Compilation…",  group: "live", tone: "busy" },
+    stopped:  { text: "Arrêtée",       group: "off",  tone: "off" },
+  };
+  const st = (p) => states[p.state] || { text: p.state, group: "live", tone: "busy" };
+  const checkErrors = (p) => p.state === "running" && p.last_check ? p.last_check.errors : 0;
+  const group = (p) => checkErrors(p) > 0 ? "todo" : st(p).group;
+  const stateText = (p) => checkErrors(p) > 0 ? "En ligne, " + plural(checkErrors(p), "erreur") : st(p).text;
+  const tone = (p) => checkErrors(p) > 0 ? "warn" : st(p).tone;
+  const okBuild = (p) => (p.builds || []).find((b) => b.status === "ok");
+  const status = (p) => el("span", { class: "status tone-" + tone(p) }, el("i", { class: "dot", "aria-hidden": "true" }), stateText(p));
+
+  // ---- appels au daemon ----
+  class HttpError extends Error { constructor(msg, code) { super(msg); this.code = code; } }
+  async function api(method, path, body) {
+    const headers = {};
+    if (S.token) headers.Authorization = "Bearer " + S.token;
+    if (body) headers["Content-Type"] = "application/json";
+    let r;
     try {
-      const r = await api("POST", "/api/login", { password: $("password").value });
-      token = r.token;
-      $("password").value = "";
-      timer = setInterval(() => {
-        if (document.hidden || !token) return;
-        if (current) refreshDetail(); else refreshList();
-      }, 3000);
-      route();
-    } catch (e) { $("login-error").textContent = e.message; }
+      r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: "no-store" });
+    } catch (e) {
+      throw new HttpError("le daemon ne répond pas", 0);
+    }
+    const data = await r.json().catch(() => null);
+    if (r.status === 401 && path !== "/api/login") {
+      logout("Session expirée : reconnecte-toi.");
+      throw new HttpError("connexion requise", 401);
+    }
+    // Sans réponse JSON, c'est le proxy qui parle : le daemon est tombé.
+    if (!r.ok && !data && r.status >= 502) throw new HttpError("le daemon ne répond pas", 0);
+    if (!r.ok) throw new HttpError((data && data.error) || "erreur " + r.status, r.status);
+    return data;
+  }
+
+  // Captures : une balise <img> ne peut pas envoyer le jeton. On les charge par
+  // fetch, puis on les montre par une URL blob: locale, gardée en cache.
+  const blobs = new Map();
+  function shotImg(p, shot, alt) {
+    const img = el("img", { alt, decoding: "async" });
+    const key = p.id + "/" + p.last_check.id + "/" + shot.page;
+    const set = (u) => { img.src = u; };
+    const known = blobs.get(key);
+    if (typeof known === "string") { set(known); return img; }
+    const job = known || fetch(enc(p) + "/checks/" + encodeURIComponent(p.last_check.id) + "/" + shot.page,
+      { headers: { Authorization: "Bearer " + S.token }, cache: "no-store" })
+      .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+      .then((b) => { const u = URL.createObjectURL(b); blobs.set(key, u); return u; });
+    if (!known) { blobs.set(key, job); job.catch(() => blobs.delete(key)); }
+    job.then(set, () => { img.replaceWith(el("span", { text: "Capture illisible" })); });
+    return img;
+  }
+  const shotFor = (p, viewport) => p.last_check && p.last_check.shots.find((s) => s.viewport === viewport);
+
+  // ---- retours immédiats ----
+  function toast(text, bad) {
+    const t = el("div", { class: "toast" }, icon(bad ? "alert" : "check", 18), el("span", { text }));
+    $("#toasts").append(t);
+    setTimeout(() => t.classList.add("out"), bad ? 5000 : 2600);
+    setTimeout(() => t.remove(), bad ? 5400 : 3000);
+  }
+  // Un bouton qui travaille : désactivé, libellé « en cours », puis rendu.
+  async function busy(btn, working, job) {
+    const label = btn.querySelector(".label") || btn;
+    const old = label.textContent;
+    btn.disabled = true; btn.setAttribute("aria-busy", "true"); btn.classList.add("is-busy");
+    label.textContent = working;
+    try { return await job(); } catch (e) { if (e.code !== 401) toast(e.message, true); return null; }
+    finally { btn.disabled = false; btn.removeAttribute("aria-busy"); btn.classList.remove("is-busy"); label.textContent = old; }
+  }
+  function button(cls, ic, label, onclick, extra) {
+    return el("button", Object.assign({ type: "button", class: "btn " + cls, onclick }, extra || {}), ic ? icon(ic, 18) : null, el("span", { class: "label", text: label }));
+  }
+  function copyButton(text, label, cls) {
+    const lab = el("span", { class: "label", text: label || "Copier" });
+    const b = el("button", { type: "button", class: cls || "btn btn-quiet", onclick: async () => {
+      const ok = await copy(typeof text === "function" ? text() : text);
+      b.replaceChildren(icon(ok ? "check" : "alert", 18), lab);
+      lab.textContent = ok ? "Copié" : "Copie impossible";
+      toast(ok ? "Copié dans le presse-papiers" : "Copie impossible : sélectionne le texte à la main", !ok);
+      setTimeout(() => { b.replaceChildren(icon("copy", 18), lab); lab.textContent = label || "Copier"; }, 2000);
+    } }, icon("copy", 18), lab);
+    return b;
+  }
+
+  // ---- menus et boîtes de dialogue ----
+  let menuSeq = 0;
+  function closeMenus() {
+    $$(".menu").forEach((m) => { m.hidden = true; });
+    $$("[aria-haspopup=menu]").forEach((b) => b.setAttribute("aria-expanded", "false"));
+  }
+  function menu(label, items, key) {
+    const id = "menu-" + ++menuSeq;
+    const btn = el("button", { type: "button", class: "btn btn-quiet btn-icon", "aria-haspopup": "menu", "aria-expanded": "false",
+      "aria-controls": id, "aria-label": label, "data-k": key }, icon("more", 20));
+    const list = el("div", { id, class: "menu", role: "menu", "aria-label": label, hidden: true });
+    const close = (focus) => { list.hidden = true; btn.setAttribute("aria-expanded", "false"); if (focus) btn.focus(); };
+    for (const it of items) {
+      if (it === "-") { list.append(el("div", { class: "menu-sep", role: "separator" })); continue; }
+      list.append(el("button", { type: "button", role: "menuitem", class: "menu-item" + (it.danger ? " danger" : ""),
+        onclick: () => { close(true); it.run(btn); } }, icon(it.icon, 18), el("span", { text: it.label })));
+    }
+    btn.addEventListener("click", () => {
+      const open = list.hidden;
+      closeMenus();
+      list.hidden = !open; btn.setAttribute("aria-expanded", String(open));
+      if (open) list.querySelector("[role=menuitem]").focus();
+    });
+    list.addEventListener("keydown", (e) => {
+      const its = $$("[role=menuitem]", list), i = its.indexOf(document.activeElement);
+      if (e.key === "Escape") { e.preventDefault(); close(true); }
+      else if (e.key === "ArrowDown") { e.preventDefault(); its[(i + 1) % its.length].focus(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); its[(i - 1 + its.length) % its.length].focus(); }
+      else if (e.key === "Home") { e.preventDefault(); its[0].focus(); }
+      else if (e.key === "End") { e.preventDefault(); its[its.length - 1].focus(); }
+      else if (e.key === "Tab") close(false);
+    });
+    return el("div", { class: "menu-wrap" }, btn, list);
+  }
+  document.addEventListener("click", (e) => {
+    for (const m of $$(".menu:not([hidden])")) if (!m.parentElement.contains(e.target)) closeMenus();
   });
-  $("logout").addEventListener("click", () => logout());
-  $("d-reload").addEventListener("click", () => action("reload"));
-  $("d-stop").addEventListener("click", () => action("stop"));
-  $("d-follow").addEventListener("change", startLogs);
-  window.addEventListener("hashchange", route);
+
+  function dialog(title, body, actions, cls) {
+    const d = el("dialog", { class: "dialog " + (cls || ""), "aria-labelledby": "dlg-title" },
+      el("h2", { id: "dlg-title", text: title }), body,
+      el("div", { class: "dialog-actions" }, actions.map((a) => el("button", { type: "button", class: a.cls || "btn btn-quiet",
+        onclick: () => { d.close(); if (a.run) a.run(); } }, a.label))));
+    d.addEventListener("close", () => { d.remove(); render(); });
+    document.body.append(d);
+    d.showModal();
+    return d;
+  }
+  // Seule action qui demande confirmation : elle supprime des données.
+  function confirmDelete(p) {
+    dialog("Supprimer la preview ?",
+      el("p", {}, "Le port, l'adresse, les journaux, les builds et les captures de ", el("strong", { text: p.branch }),
+        " seront supprimés. Le worktree et son code ne sont pas touchés."),
+      [{ label: "Annuler" }, { label: "Supprimer", cls: "btn btn-danger", run: async () => {
+        toast("Suppression…");
+        try {
+          await api("POST", enc(p) + "/delete");
+          toast("Preview supprimée");
+          S.list = (S.list || []).filter((x) => x.id !== p.id);
+          go(null);
+        } catch (e) { if (e.code !== 401) toast(e.message, true); }
+      } }]);
+  }
+  function qrDialog(p) {
+    dialog("Ouvrir sur le téléphone", el("div", { class: "qr-box" },
+      el("div", { class: "qr" }, window.QR ? QR.svg(p.url) : null),
+      el("p", { class: "muted", text: "Scanne avec l'appareil photo. Le téléphone doit être connecté à WireGuard." }),
+      el("p", { class: "mono small", text: short(p.url) })), [{ label: "Fermer", cls: "btn btn-primary" }], "dialog-qr");
+  }
+
+  // ---- recherche Ctrl+K ----
+  const order = ["todo", "live", "off"];
+  function palette() {
+    if ($("dialog.palette") || !S.token || !S.list) return;
+    closeMenus();
+    const input = el("input", { type: "search", class: "pal-input", placeholder: "Projet, branche ou état…", "aria-label": "Rechercher une preview",
+      role: "combobox", "aria-expanded": "true", "aria-controls": "pal-list", "aria-autocomplete": "list", autocomplete: "off", spellcheck: "false" });
+    const list = el("ul", { id: "pal-list", class: "pal-list", role: "listbox", "aria-label": "Résultats" });
+    const d = el("dialog", { class: "dialog palette", "aria-label": "Rechercher une preview" }, input, list,
+      el("p", { class: "pal-hint" }, el("kbd", { text: "↑" }), el("kbd", { text: "↓" }), " pour choisir, ",
+        el("kbd", { text: "Entrée" }), " pour ouvrir, ", el("kbd", { text: "Échap" }), " pour fermer"));
+    let sel = 0, results = [];
+    const draw = () => {
+      const q = input.value.trim();
+      results = S.list.filter((p) => matches(p.project + " " + p.branch + " " + stateText(p), q))
+        .sort((a, b) => order.indexOf(group(a)) - order.indexOf(group(b))).slice(0, 12);
+      list.replaceChildren();
+      if (!results.length) list.append(el("li", { class: "pal-empty", text: q ? "Aucune preview ne correspond à « " + q + " »." : "Aucune preview." }));
+      results.forEach((p, i) => list.append(el("li", { id: "pal-" + i, role: "option", "aria-selected": String(i === sel), class: "pal-item", onclick: () => choose(i) },
+        el("span", { class: "pal-main" }, el("span", { class: "pal-branch" }, highlight(p.branch, q)), el("span", { class: "pal-project" }, highlight(p.project, q))),
+        status(p))));
+      if (results.length) { input.setAttribute("aria-activedescendant", "pal-" + sel); $("#pal-" + sel, list).scrollIntoView({ block: "nearest" }); }
+      else input.removeAttribute("aria-activedescendant");
+    };
+    const choose = (i) => { const p = results[i]; if (!p) return; d.close(); go(p.id); };
+    input.addEventListener("input", () => { sel = 0; draw(); });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") { e.preventDefault(); sel = Math.min(sel + 1, results.length - 1); draw(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); sel = Math.max(sel - 1, 0); draw(); }
+      else if (e.key === "Enter") { e.preventDefault(); choose(sel); }
+    });
+    d.addEventListener("click", (e) => { if (e.target === d) d.close(); });
+    d.addEventListener("close", () => { d.remove(); render(); });
+    document.body.append(d);
+    draw();
+    d.showModal();
+    input.focus();
+  }
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); palette(); }
+  });
+
+  // ---- navigation ----
+  const go = (id) => { location.hash = id ? "#/p/" + encodeURIComponent(id) : ""; };
+  window.addEventListener("hashchange", () => {
+    if (location.hash === "#journal" || location.hash === "#main") return;
+    route();
+    window.scrollTo(0, 0);
+    const h = $("main h1");
+    if (h) h.focus({ preventScroll: true });
+  });
+  function route() {
+    const m = location.hash.match(/^#\/p\/([a-z0-9-]+)$/);
+    const id = m ? m[1] : null;
+    if (id !== S.current) { stopLogs(); S.current = id; }
+    render(true);
+  }
+
+  // ---- actions ----
+  const enc = (p) => "/api/previews/" + encodeURIComponent(p.id);
+  async function run(btn, working, job) {
+    if (btn) return busy(btn, working, job);
+    toast(working);
+    try { return await job(); } catch (e) { if (e.code !== 401) toast(e.message, true); return null; }
+  }
+  function doReload(p, btn) {
+    const word = p.type === "artifact" ? "Compilation" : p.state === "stopped" ? "Démarrage" : "Relance";
+    return run(btn, word + "…", async () => {
+      await api("POST", enc(p) + "/reload");
+      toast(word + " demandée : suis le journal");
+      setTimeout(refresh, 500);
+    });
+  }
+  function doStop(p) {
+    return run(null, "Arrêt…", async () => {
+      await api("POST", enc(p) + "/stop");
+      toast("Preview arrêtée. Son adresse reste réservée.");
+      refresh();
+    });
+  }
+  function doCheck(p, btn) {
+    return run(btn, "Vérification…", async () => {
+      const v = await api("POST", enc(p) + "/check");
+      const n = v.last_check ? v.last_check.errors : 0;
+      toast(n ? plural(n, "erreur") + " dans la page" : "Vérifiée : aucune erreur");
+      refresh();
+    });
+  }
+  function doDownload(p, b, f, btn) {
+    return busy(btn, "Préparation…", async () => {
+      const t = await api("POST", enc(p) + "/builds/" + encodeURIComponent(b.id) + "/" + encodeURIComponent(f.name));
+      toast("Téléchargement de " + f.name);
+      location.href = t.url; // lien à usage unique, valable 60 s
+    });
+  }
+
+  // ---- en-tête ----
+  function header() {
+    const inner = el("div", { class: "top-in" },
+      el("a", { class: "brand", href: "#", "data-k": "brand" }, el("span", { class: "brand-mark", "aria-hidden": "true" }), "preview"));
+    if (S.token) {
+      inner.append(
+        el("button", { type: "button", class: "btn search-btn", "aria-label": "Rechercher une preview (Ctrl+K)", "aria-keyshortcuts": "Control+K", onclick: palette, "data-k": "search" },
+          icon("search", 18), el("span", { class: "label", text: "Rechercher" }), el("kbd", { text: "Ctrl K" })),
+        menu("Menu", [
+          { icon: "sun", label: "Thème clair", run: () => { theme("light"); toast("Thème clair"); } },
+          { icon: "moon", label: "Thème sombre", run: () => { theme("dark"); toast("Thème sombre"); } },
+          { icon: "auto", label: "Thème du système", run: () => { theme("auto"); toast("Thème du système"); } },
+          "-",
+          { icon: "logout", label: "Se déconnecter", run: () => logout("Déconnecté.") },
+        ], "menu-top"));
+    }
+    $("#top").replaceChildren(inner);
+  }
+
+  // ---- accueil ----
+  function primaryAction(p) {
+    const k = "act-" + p.id;
+    const toDetail = (label, strong) => el("a", { class: "btn" + (strong ? " btn-primary" : ""), href: "#/p/" + p.id, "data-k": k },
+      el("span", { class: "label", text: label }));
+    if (p.state === "failed") return toDetail("Voir l'erreur", true);
+    if (checkErrors(p) > 0) return toDetail("Voir les erreurs", true);
+    if (p.state === "running" && p.url) return el("a", { class: "btn", href: p.url, target: "_blank", rel: "noopener noreferrer", "data-k": k },
+      icon("open", 18), el("span", { class: "label", text: "Ouvrir" }));
+    if (p.state === "stopped") { const b = button("", "play", "Démarrer", () => doReload(p, b), { "data-k": k }); return b; }
+    if (p.type === "artifact" && p.state === "built") {
+      const b = okBuild(p);
+      if (b && b.files && b.files.length === 1) { const btn = button("", "download", "Télécharger", () => doDownload(p, b, b.files[0], btn), { "data-k": k }); return btn; }
+      return toDetail("Télécharger…");
+    }
+    return toDetail("Suivre");
+  }
+  function thumb(p) {
+    if (p.type === "artifact") return el("div", { class: "thumb" }, icon("file", 22));
+    const s = shotFor(p, "ordinateur");
+    if (s && p.state === "running") return el("div", { class: "thumb" }, shotImg(p, s, ""));
+    return el("div", { class: "thumb" }, el("span", { text: p.state === "running" ? "Pas encore vérifiée" : p.state === "failed" ? "Pas de capture" : "—" }));
+  }
+  function row(p) {
+    return el("li", { class: "row" },
+      thumb(p),
+      el("div", { class: "row-body" },
+        el("a", { class: "row-title", href: "#/p/" + p.id, title: p.branch, "data-k": "row-" + p.id },
+          el("span", { class: "project", text: p.project }), el("span", { class: "branch", text: p.branch })),
+        el("div", { class: "meta" }, status(p), el("span", { text: ago(p.last_activity) }))),
+      el("div", { class: "row-act" }, primaryAction(p)));
+  }
+  function groups(list) {
+    const g = { todo: [], live: [], off: [] };
+    list.forEach((p) => g[group(p)].push(p));
+    Object.values(g).forEach((x) => x.sort((a, b) => new Date(b.last_activity) - new Date(a.last_activity)));
+    return g;
+  }
+  function sections(list) {
+    const g = groups(list);
+    const sec = (key, title, items, collapsible) => {
+      if (!items.length) return null;
+      const ul = el("ul", { class: "rows" }, items.map(row));
+      const h = [el("span", { text: title }), el("span", { class: "count", text: String(items.length) })];
+      if (collapsible) {
+        const d = el("details", {}, el("summary", { "data-k": "fold-" + key }, h), ul);
+        d.open = S.openOff;
+        d.addEventListener("toggle", () => { S.openOff = d.open; });
+        return el("section", { class: "group group-" + key, "aria-label": title }, d);
+      }
+      return el("section", { class: "group group-" + key, "aria-label": title }, el("h2", {}, h), ul);
+    };
+    return [sec("todo", "À traiter", g.todo), sec("live", "En cours", g.live), sec("off", "Arrêtées", g.off, g.off.length > 3)];
+  }
+  function home() {
+    const list = S.list;
+    const h1 = el("h1", { text: "Previews", tabindex: "-1", "data-k": "title" });
+    if (!list.length) return [el("div", { class: "page-head" }, h1),
+      el("div", { class: "empty" }, el("h2", { text: "Aucune preview pour l'instant" }),
+        el("p", { text: "Une preview apparaît ici dès qu'un agent ou toi la lancez dans un worktree. Elle garde la même adresse d'un redémarrage à l'autre." }),
+        el("div", { class: "cmd" }, el("code", { text: "preview up" }), copyButton("preview up", "Copier")))];
+    const todo = groups(list).todo.length;
+    return [el("div", { class: "page-head" }, h1,
+      el("p", { text: plural(list.length, "preview") + " · " + (todo ? todo + " à traiter" : "rien à traiter") })), ...sections(list)];
+  }
+  function loading() {
+    const r = () => el("li", { class: "row" }, el("div", { class: "thumb skel" }),
+      el("div", { class: "row-body" }, el("div", { class: "skel sk-1" }), el("div", { class: "skel sk-2" }), el("div", { class: "skel sk-3" })), el("div", {}));
+    return [el("div", { class: "page-head" }, el("h1", { text: "Previews", tabindex: "-1" }), el("p", { role: "status", text: "Chargement des previews…" })),
+      el("section", { class: "group" }, el("ul", { class: "rows", "aria-hidden": "true" }, r(), r(), r(), r()))];
+  }
+  function loadFailed() {
+    const msg = S.loadError;
+    const b = button("btn-primary", "reload", "Réessayer", () => busy(b, "Nouvel essai…", refresh), { "data-k": "retry" });
+    return [el("div", { class: "page-head" }, el("h1", { text: "Previews", tabindex: "-1" })),
+      el("div", { class: "notice notice-bad", role: "alert" }, icon("alert", 22),
+        el("h2", { text: "Impossible de charger les previews" }),
+        el("p", { text: "Le daemon a répondu « " + msg + " ». Les previews continuent de tourner ; seule la liste n'a pas pu être lue." }),
+        el("div", { class: "acts" }, b, copyButton(msg + " (GET /api/previews)", "Copier l'erreur"))),
+      ...(S.list && S.list.length ? [el("p", { class: "p-note", text: "Dernière liste connue :" }), ...sections(S.list)] : [])];
+  }
+  function offline() {
+    const b = button("btn-primary", "reload", "Réessayer maintenant", () => busy(b, "Connexion…", refresh), { "data-k": "retry" });
+    return [el("div", { class: "offline", role: "alert" }, icon("off", 40),
+      el("h1", { text: "Le daemon ne répond plus", tabindex: "-1" }),
+      el("p", { text: "L'interface n'arrive plus à joindre preview. Les previews déjà lancées ne s'arrêtent pas pour autant." }),
+      el("p", {}, "Nouvel essai automatique toutes les 5 s. Si ça dure, sur le VPS : ", el("code", { text: "systemctl --user status preview" })),
+      el("div", { class: "acts" }, b, copyButton("systemctl --user status preview", "Copier la commande")))];
+  }
+  function login(message) {
+    const pw = el("input", { id: "pw", type: "password", autocomplete: "current-password", "aria-describedby": "login-error" });
+    const err = el("p", { id: "login-error", class: "small form-error", role: "alert", hidden: !message, text: message || "" });
+    const btn = el("button", { type: "submit", class: "btn btn-primary" }, el("span", { class: "label", text: "Se connecter" }));
+    const form = el("form", { class: "login", onsubmit: async (e) => {
+      e.preventDefault();
+      if (!pw.value) { err.hidden = false; err.textContent = "Saisis le mot de passe."; pw.focus(); return; }
+      err.hidden = true;
+      let failed = null;
+      const r = await busy(btn, "Connexion…", async () => {
+        try { return await api("POST", "/api/login", { password: pw.value }); }
+        catch (x) { failed = x.code === 0 ? "Le daemon ne répond pas." : x.message; return null; }
+      });
+      if (!r) { err.hidden = false; err.textContent = failed || "Connexion impossible."; pw.select(); return; }
+      S.token = r.token;
+      S.list = null; S.loadError = null; S.offline = false; S.loginMessage = null;
+      route();
+      const h = $("main h1"); if (h) h.focus();
+      refresh();
+      schedule();
+    } }, el("h1", { text: "Connexion" }), el("p", { text: "Interface de preview sur ce VPS." }),
+      el("div", { class: "field" }, el("label", { for: "pw", text: "Mot de passe" }), pw), err, btn,
+      el("p", { class: "foot muted", text: "La session vit seulement dans cet onglet : recharger la page demande de se reconnecter." }));
+    setTimeout(() => pw.focus(), 0);
+    return [form];
+  }
+
+  // ---- journal ----
+  function stopLogs() {
+    if (S.log) { S.log.ctrl.abort(); clearTimeout(S.log.retry); }
+    S.log = null;
+  }
+  const lineClass = (t) => /^\[preview\]|^===/.test(t) ? (/échec|erreur|error/i.test(t) ? "l l-bad" : "l l-meta")
+    : /error|échec|exception|panic|fatal|ELIFECYCLE|ERR!|^\s+at /i.test(t) ? "l l-bad" : "l";
+  const busyState = (p) => ["failed", "starting", "setup", "building"].includes(p.state);
+  function logState(p) {
+    if (S.log && S.log.id === p.id) return S.log;
+    stopLogs();
+    const L = S.log = { id: p.id, lines: [], paused: false, pending: 0, ctrl: new AbortController(), view: null, retry: null, tick: null };
+    const add = (lines) => {
+      L.lines.push(...lines);
+      let cut = 0;
+      if (L.lines.length > 5000) { cut = L.lines.length - 5000; L.lines.splice(0, cut); }
+      if (L.view) L.view.append(lines, cut);
+      // L'encadré d'erreur dépend du journal : on le met à jour, sans s'emballer.
+      const cur = S.list && S.list.find((x) => x.id === L.id);
+      if (cur && busyState(cur) && !L.tick) L.tick = setTimeout(() => { L.tick = null; render(); }, 300);
+    };
+    const follow = async () => {
+      try {
+        const r = await fetch(enc(p) + "/logs?follow=1", { headers: { Authorization: "Bearer " + S.token }, signal: L.ctrl.signal, cache: "no-store" });
+        if (!r.ok) throw new Error(String(r.status));
+        const reader = r.body.getReader(), dec = new TextDecoder();
+        let buf = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const parts = buf.split("\n");
+          buf = parts.pop();
+          if (parts.length) add(parts);
+        }
+      } catch (e) { if (L.ctrl.signal.aborted) return; }
+      // Flux coupé (daemon relancé, réseau) : on reprend depuis la fin du fichier.
+      if (!L.ctrl.signal.aborted) L.retry = setTimeout(() => { L.lines = []; if (L.view) L.view.reset(); follow(); }, 3000);
+    };
+    follow();
+    return L;
+  }
+  function logView(p) {
+    const L = logState(p);
+    if (L.view) return L.view.node;
+    const box = el("div", { class: "log", role: "log", "aria-label": "Journal", tabindex: "0" });
+    const count = el("span", { class: "log-count", "aria-live": "polite" });
+    const search = el("input", { type: "search", class: "log-search", placeholder: "Rechercher dans le journal", "aria-label": "Rechercher dans le journal", "data-k": "log-search" });
+    const pauseLab = el("span", { class: "label", text: "Pause" });
+    const pause = el("button", { type: "button", class: "btn btn-quiet", "aria-pressed": "false", "data-k": "log-pause" }, icon("pause", 18), pauseLab);
+    const resume = el("button", { type: "button", class: "log-new", hidden: true });
+    let hits = [], hit = -1;
+    const q = () => search.value.trim();
+    const lineEl = (t) => el("div", { class: lineClass(t) }, highlight(t || " ", q()));
+    const counter = () => { count.textContent = q() ? (hits.length ? plural(hits.length, "ligne") : "aucune ligne") : plural(L.lines.length, "ligne"); };
+    const findHits = () => { hits = q() ? $$(".l", box).filter((x) => x.querySelector("mark")) : []; hit = -1; counter(); };
+    const atBottom = () => box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    const draw = () => {
+      box.replaceChildren(...L.lines.map(lineEl));
+      findHits();
+      if (!L.paused && !q()) box.scrollTop = box.scrollHeight;
+    };
+    const jump = (dir) => {
+      if (!hits.length) return;
+      hit = (hit + dir + hits.length) % hits.length;
+      hits.forEach((h) => h.classList.remove("l-current"));
+      hits[hit].classList.add("l-current");
+      hits[hit].scrollIntoView({ block: "center" });
+      count.textContent = (hit + 1) + " sur " + hits.length;
+    };
+    const setPaused = (v) => {
+      L.paused = v;
+      pause.setAttribute("aria-pressed", String(v));
+      pause.replaceChildren(icon(v ? "play" : "pause", 18), pauseLab);
+      pauseLab.textContent = v ? "Reprendre" : "Pause";
+      if (!v) { L.pending = 0; resume.hidden = true; draw(); }
+    };
+    search.addEventListener("input", draw);
+    search.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); jump(e.shiftKey ? -1 : 1); } });
+    pause.addEventListener("click", () => { setPaused(!L.paused); toast(L.paused ? "Journal en pause" : "Journal repris"); });
+    resume.addEventListener("click", () => setPaused(false));
+    const prev = el("button", { type: "button", class: "btn btn-quiet btn-icon", "aria-label": "Résultat précédent", onclick: () => jump(-1) }, icon("back", 18));
+    const next = el("button", { type: "button", class: "btn btn-quiet btn-icon flip", "aria-label": "Résultat suivant", onclick: () => jump(1) }, icon("back", 18));
+    const node = el("div", { class: "log-wrap" },
+      el("div", { class: "log-tools" }, el("div", { class: "log-find" }, icon("search", 18), search, count, prev, next), pause),
+      el("div", { class: "log-frame" }, box, resume));
+    L.view = {
+      node,
+      reset: () => { box.replaceChildren(); hits = []; counter(); },
+      append: (lines, cut) => {
+        if (L.paused) {
+          L.pending += lines.length;
+          resume.hidden = false;
+          resume.textContent = plural(L.pending, "nouvelle ligne") + " · Reprendre";
+          return;
+        }
+        const stick = atBottom() && !q();
+        for (let i = 0; i < cut && box.firstChild; i++) box.firstChild.remove();
+        box.append(...lines.map(lineEl));
+        if (q()) findHits(); else counter();
+        if (stick) box.scrollTop = box.scrollHeight;
+      },
+    };
+    draw();
+    return node;
+  }
+
+  // L'erreur utile : la dernière ligne d'erreur du journal, et l'endroit du code qu'elle cite.
+  function usefulError(p) {
+    const lines = S.log && S.log.id === p.id ? S.log.lines : [];
+    let idx = -1;
+    for (let i = lines.length - 1; i >= 0 && i >= lines.length - 400; i--) {
+      const t = lines[i];
+      if (/^\[preview\]|^===|^\s+at |ELIFECYCLE|Command failed|exit(ed)? (with )?(status|code)/i.test(t)) continue;
+      if (/\b\w*(Error|Exception)\b|error[:[]|\bERR!|panic:|fatal:|Traceback|\bfailed\b|cannot |impossible/i.test(t)) { idx = i; break; }
+    }
+    if (idx < 0) return { line: p.last_error || "", at: "" };
+    const loc = /(?:file:\/\/)?(\/[^\s:()'"]+):(\d+)(?::(\d+))?/;
+    const pick = (i) => { const m = lines[i].match(loc); return m && !/node_modules|node:internal/.test(m[1]) ? m[1] + ":" + m[2] + (m[3] ? ":" + m[3] : "") : ""; };
+    let at = "";
+    for (let i = idx; i < Math.min(lines.length, idx + 8) && !at; i++) at = pick(i);
+    for (let i = idx - 1; i >= Math.max(0, idx - 4) && !at; i--) at = pick(i);
+    if (at.startsWith(p.path + "/")) at = at.slice(p.path.length + 1);
+    return { line: lines[idx].trim(), at };
+  }
+  function errorText(p, e) {
+    const lines = S.log && S.log.id === p.id ? S.log.lines.slice(-30) : [];
+    const head = [p.branch + " (" + p.project + ") : " + e.line];
+    if (e.at) head.push("dans " + e.at);
+    if (p.last_error && p.last_error !== e.line) head.push(p.last_error);
+    return head.concat(lines.length ? ["", "Fin du journal :", ...lines] : []).join("\n");
+  }
+
+  // ---- détail ----
+  function errorBox(p) {
+    if (p.state === "failed") {
+      const e = usefulError(p);
+      return el("section", { class: "err", role: "alert", "aria-labelledby": "err-h" },
+        el("div", { class: "err-head" }, icon("alert", 20), el("h2", { id: "err-h", class: "err-title", text: p.type === "artifact" ? "La compilation a échoué" : "La preview s'est arrêtée" })),
+        el("p", { class: "err-line", text: e.line || "Aucune ligne d'erreur dans le journal." }),
+        el("p", { class: "err-at", text: [e.at ? "dans " + e.at : null, p.last_error && p.last_error !== e.line ? p.last_error : null, ago(p.last_activity)].filter(Boolean).join(" · ") }),
+        el("div", { class: "err-acts" }, copyButton(() => errorText(p, usefulError(p)), "Copier l'erreur", "btn"),
+          el("a", { class: "btn btn-quiet", href: "#journal", onclick: (ev) => { ev.preventDefault(); $("#journal").scrollIntoView(); $(".log-search").focus({ preventScroll: true }); } },
+            el("span", { class: "label", text: "Voir dans le journal" }))));
+    }
+    const c = p.last_check;
+    if (checkErrors(p) > 0) {
+      const txt = () => p.branch + " (" + p.project + ") : " + plural(c.errors, "erreur") + "\n" + c.items.map((i) => i.text + " (" + (i.url || i.path) + ", " + i.viewport + ")").join("\n");
+      return el("section", { class: "err err-warn", "aria-labelledby": "err-h" },
+        el("div", { class: "err-head" }, icon("alert", 20), el("h2", { id: "err-h", class: "err-title", text: "La page s'affiche, avec " + plural(c.errors, "erreur") })),
+        el("ul", {}, c.items.map((it) => el("li", {}, el("span", { class: "mono small", text: it.text }), " ",
+          el("span", { class: "muted small", text: "(" + (it.url || it.path) + ", " + it.viewport + ")" })))),
+        el("div", { class: "err-acts" }, copyButton(txt, "Copier les erreurs", "btn")));
+    }
+    return null;
+  }
+  function detailPrimary(p) {
+    if (p.state === "failed" || (p.type === "artifact" && p.state === "built")) {
+      const b = button("btn-primary", "reload", p.type === "artifact" ? "Recompiler" : "Relancer", () => doReload(p, b), { "data-k": "primary" });
+      return b;
+    }
+    if (p.state === "stopped") { const b = button("btn-primary", "play", "Démarrer", () => doReload(p, b), { "data-k": "primary" }); return b; }
+    if (p.state === "running" && p.url) return el("a", { class: "btn btn-primary", href: p.url, target: "_blank", rel: "noopener noreferrer", "data-k": "primary" },
+      icon("open", 18), el("span", { class: "label", text: "Ouvrir" }));
+    return null; // en cours : rien à faire, le journal avance
+  }
+  function detail(p) {
+    if (!p) return [el("a", { class: "back", href: "#", "data-k": "back" }, icon("back", 18), "Previews"),
+      el("div", { class: "notice" }, icon("alert", 22), el("h1", { class: "err-title", tabindex: "-1", text: "Cette preview n'existe plus" }),
+        el("p", { text: "Elle a été supprimée, ou son worktree a été nettoyé." }))];
+    const running = ["running", "starting", "setup"].includes(p.state);
+    const primaryIsReload = p.state === "failed" || p.state === "stopped" || (p.type === "artifact" && p.state === "built");
+    const actions = [
+      !primaryIsReload ? { icon: "reload", label: p.type === "artifact" ? "Recompiler" : "Relancer", run: () => doReload(p) } : null,
+      running && p.type === "web" ? { icon: "stop", label: "Arrêter", run: () => doStop(p) } : null,
+      p.type === "web" && p.state === "running" ? { icon: "eye", label: "Vérifier dans le navigateur", run: () => doCheck(p) } : null,
+      p.url ? { icon: "copy", label: "Copier l'adresse", run: async () => { const ok = await copy(p.url); toast(ok ? "Adresse copiée" : "Copie impossible", !ok); } } : null,
+      p.url ? { icon: "qr", label: "QR code pour le téléphone", run: () => qrDialog(p) } : null,
+      { icon: "copy", label: "Copier le chemin du worktree", run: async () => { const ok = await copy(p.path); toast(ok ? "Chemin copié" : "Copie impossible", !ok); } },
+      "-",
+      { icon: "x", label: "Supprimer la preview…", danger: true, run: () => confirmDelete(p) },
+    ].filter(Boolean);
+    const head = el("div", { class: "d-head" },
+      el("div", {},
+        el("h1", { tabindex: "-1", text: p.branch, "data-k": "title" }),
+        el("div", { class: "d-sub" }, el("span", { text: p.project }), status(p), el("span", { text: ago(p.last_activity) }))),
+      el("div", { class: "d-acts" }, detailPrimary(p), menu("Autres actions", actions, "menu-detail")));
+
+    const side = [];
+    if (p.url) {
+      side.push(el("section", { class: "panel", "aria-labelledby": "h-url" }, el("h2", { id: "h-url", text: "Adresse" }),
+        el("div", { class: "url-row" }, el("a", { href: p.url, target: "_blank", rel: "noopener noreferrer", class: "mono-url small", text: short(p.url) }),
+          copyButton(p.url, "Copier l'adresse")),
+        window.QR ? el("div", { class: "qr-inline" }, QR.svg(p.url), el("p", { text: "Pour l'ouvrir sur le téléphone, scanne ce code (WireGuard actif)." })) : null));
+    }
+    if (p.type === "web") {
+      const c = p.last_check, d = shotFor(p, "ordinateur"), m = shotFor(p, "mobile");
+      const chk = p.state === "running" ? button("", "eye", c ? "Vérifier à nouveau" : "Vérifier maintenant", () => doCheck(p, chk), { "data-k": "check" }) : null;
+      side.push(el("section", { class: "panel", "aria-labelledby": "h-shots" },
+        el("h2", { id: "h-shots" }, "Captures", el("span", { class: "muted", text: c ? ago(c.at) : "" })),
+        c && (d || m) ? el("div", { class: "shots" },
+          d ? el("figure", { class: "shot desk" }, el("div", { class: "frame" }, shotImg(p, d, "Capture ordinateur de " + d.path)), el("figcaption", { text: "Ordinateur" })) : el("span"),
+          m ? el("figure", { class: "shot mobile" }, el("div", { class: "frame" }, shotImg(p, m, "Capture mobile de " + m.path)), el("figcaption", { text: "Mobile" })) : null)
+          : el("p", { class: "p-note", text: p.state === "running" ? "Pas encore de capture." : "Pas de capture : la preview ne tourne pas." }),
+        c && !checkErrors(p) && p.state === "running" ? el("p", { class: "p-note", text: c.warnings ? "Aucune erreur, " + plural(c.warnings, "avertissement") + "." : "Aucune erreur console ni réseau." }) : null,
+        chk ? el("div", { class: "panel-acts" }, chk) : null));
+    }
+    side.push(el("section", { class: "panel", "aria-labelledby": "h-info" }, el("h2", { id: "h-info", text: "Détails" }),
+      el("dl", { class: "kv" }, ...[["Type", p.type === "web" ? "Web" : "Compilé"],
+        p.memory_bytes ? ["Mémoire", human(p.memory_bytes) + (p.memory_max ? " sur " + human(p.memory_max) : "")] : null,
+        p.cpu_limit ? ["CPU", Math.round(p.cpu_percent || 0) + " % · " + String(p.cpu_limit).replace(".", ",") + " cœur" + (p.cpu_limit > 1 ? "s" : "") + " max"] : null,
+        p.port ? ["Port", String(p.port)] : null,
+        ["Worktree", p.path], ["Unité", p.unit]].filter(Boolean).flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })]))));
+
+    const mainCol = [];
+    if (p.type === "artifact") mainCol.push(buildsPanel(p));
+    mainCol.push(el("section", { class: "panel", id: "journal", "aria-labelledby": "h-log" }, el("h2", { id: "h-log", text: "Journal" }), logView(p)));
+    return [el("a", { class: "back", href: "#", "data-k": "back" }, icon("back", 18), "Previews"),
+      head, errorBox(p), el("div", { class: "d-grid" }, el("div", {}, mainCol), el("div", {}, side))];
+  }
+  function buildsPanel(p) {
+    const bs = p.builds || [];
+    const list = el("ul", { class: "builds" }, bs.map((b) => el("li", { class: "build" },
+      el("div", { class: "build-head" }, el("span", { class: "msg mono", text: (b.commit || "").slice(0, 10) || "sans commit" }),
+        el("span", { class: "status tone-" + (b.status === "ok" ? "ok" : "bad") }, el("i", { class: "dot", "aria-hidden": "true" }), b.status === "ok" ? "Réussi" : "Échoué")),
+      el("p", { class: "build-meta", text: when(b.started_at) + " · " + (b.duration_ms / 1000).toFixed(1).replace(".", ",") + " s" + (b.size ? " · " + human(b.size) : "") }),
+      b.error ? el("p", { class: "build-err", text: b.error }) : null,
+      b.status === "ok" ? (b.files || []).map((f) => {
+        const btn = button("", "download", "Télécharger", () => doDownload(p, b, f, btn), { "aria-label": "Télécharger " + f.name, "data-k": "dl-" + b.id + "-" + f.name });
+        return el("div", { class: "file" }, el("span", { class: "file-name" }, el("span", { class: "mono", text: f.name }),
+          el("small", { text: human(f.size) + " · sha256 " + (f.sha256 || "").slice(0, 12) + "…" })), btn);
+      }) : null)));
+    return el("section", { class: "panel", "aria-labelledby": "h-builds" }, el("h2", { id: "h-builds" }, "Builds", el("span", { class: "muted", text: bs.length ? plural(bs.length, "gardé") : "" })),
+      bs.length ? list : el("p", { class: "p-note", text: p.state === "building" ? "Première compilation en cours." : "Aucun build." }));
+  }
+
+  // ---- rendu ----
+  // On ne reconstruit la page que si ce qu'elle montre a changé, et jamais
+  // pendant qu'un menu ou une boîte de dialogue est ouvert : le focus reste en place.
+  function render(force) {
+    if (!force && ($(".menu:not([hidden])") || $("dialog[open]"))) return;
+    const p = S.current && S.list ? S.list.find((x) => x.id === S.current) : null;
+    const view = !S.token ? "login" : S.offline ? "offline" : S.loadError && !S.current ? "failed" : !S.list ? "loading" : S.current ? "detail" : "home";
+    const key = JSON.stringify([view, S.current, view === "login" ? S.loginMessage : S.list, S.loadError,
+      p && p.state === "failed" ? usefulError(p) : null, Math.floor(Date.now() / 30000)]);
+    if (!force && key === S.key) return;
+    S.key = key;
+    const active = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.k : null;
+    header();
+    const content = view === "login" ? login(S.loginMessage) : view === "offline" ? offline() : view === "failed" ? loadFailed()
+      : view === "loading" ? loading() : view === "detail" ? detail(p) : home();
+    const logBox = S.log && S.log.view ? $(".log", S.log.view.node) : null;
+    const top = logBox ? logBox.scrollTop : 0;
+    $("#main").replaceChildren(...content.filter(Boolean));
+    if (logBox) logBox.scrollTop = top;
+    if (active) { const n = $("[data-k='" + CSS.escape(active) + "']"); if (n && n !== document.activeElement) n.focus({ preventScroll: true }); }
+    const todo = S.list ? S.list.filter((x) => group(x) === "todo").length : 0;
+    document.title = view === "detail" && p ? p.branch + " · preview" : todo ? "(" + todo + ") preview" : "preview";
+  }
+
+  async function refresh() {
+    if (!S.token) return;
+    try {
+      const list = await api("GET", "/api/previews");
+      S.list = list; S.loadError = null; S.offline = false;
+      // Libère les captures qui ne servent plus.
+      const keep = new Set(list.filter((p) => p.last_check).map((p) => p.id + "/" + p.last_check.id));
+      for (const [k, v] of blobs) {
+        if (!keep.has(k.slice(0, k.lastIndexOf("/")))) { if (typeof v === "string") URL.revokeObjectURL(v); blobs.delete(k); }
+      }
+    } catch (e) {
+      if (e.code === 401) return;
+      if (e.code === 0) S.offline = true; else { S.offline = false; S.loadError = e.message; }
+    }
+    render();
+  }
+  function schedule() {
+    clearTimeout(S.timer);
+    S.timer = setTimeout(async () => { await refresh(); if (S.token) schedule(); }, S.offline ? 5000 : 3000);
+  }
+  function logout(message) {
+    if (S.token) { const t = S.token; fetch("/api/logout", { method: "POST", headers: { Authorization: "Bearer " + t } }).catch(() => {}); }
+    S.token = null; S.list = null; S.loadError = null; S.offline = false;
+    stopLogs();
+    clearTimeout(S.timer);
+    for (const v of blobs.values()) if (typeof v === "string") URL.revokeObjectURL(v);
+    blobs.clear();
+    S.loginMessage = message || null;
+    $$("dialog[open]").forEach((d) => d.close());
+    render(true);
+  }
+
   route();
-});
+})();

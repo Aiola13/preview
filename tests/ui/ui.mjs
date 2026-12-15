@@ -1,0 +1,230 @@
+// Teste l'interface web servie par le daemon (127.0.0.1:4000) dans Chromium,
+// sur ordinateur et mobile, en clair et en sombre. L'API est simulée par le
+// navigateur : aucun mot de passe ni aucune donnée réels.
+//
+//   node tests/ui/ui.mjs <dossier des captures>
+//
+// Pour chaque état : capture pleine page, erreurs console (dont les violations
+// de CSP), contraste WCAG AA du texte, cibles tactiles de 44 px sur mobile.
+// Puis des parcours : Ctrl+K, menu au clavier, copie en http, confirmation de
+// suppression, recherche et pause du journal, focus gardé pendant les mises à jour.
+import { createRequire } from "node:module";
+import { previews, twenty, longBranch, logs } from "./donnees.mjs";
+const require = createRequire(process.env.HOME + "/.local/share/preview/playwright/package.json");
+const { chromium } = require("playwright-core");
+const out = process.argv[2] || "/tmp/ui";
+// L'adresse publiée, en http : 127.0.0.1 compterait comme un contexte sécurisé
+// et cacherait la copie sans API du presse-papiers.
+const UI = process.env.UI || "http://dev.10-77-0-1.nip.io";
+
+const browser = await chromium.launch({ executablePath: "/usr/bin/chromium-headless-shell", chromiumSandbox: true,
+  args: ["--host-resolver-rules=MAP *.10-77-0-1.nip.io 10.77.0.1"] });
+const sizes = { ordinateur: { viewport: { width: 1440, height: 900 } },
+  mobile: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true } };
+const problems = [];
+let checks = 0;
+const ok = (cond, what) => { checks++; if (!cond) problems.push("ÉCHEC " + what); };
+
+// Fausses captures de site, dessinées une fois.
+async function fakeShot(w, h, broken) {
+  const ctx = await browser.newContext({ viewport: { width: w, height: h } });
+  const p = await ctx.newPage();
+  await p.setContent(`<body style="margin:0;font:16px sans-serif;background:#fbf6ef">
+    <div style="background:#23324a;color:#fff;padding:14px 24px">Boutique</div>
+    <div style="display:flex;gap:24px;padding:32px 24px;flex-wrap:wrap"><div style="flex:1;min-width:200px">
+    <h1 style="color:#23324a">Nouveautés d'hiver</h1><p>Livraison offerte dès 40 €.</p>
+    <span style="background:#e8a33d;padding:10px 16px;border-radius:6px">Voir la sélection</span></div>
+    <div style="flex:1;min-width:200px;height:220px;background:${broken ? "#ddd" : "#e8a33d"};border-radius:8px"></div></div></body>`);
+  const b = await p.screenshot();
+  await ctx.close();
+  return b;
+}
+const shots = { ordinateur: await fakeShot(1280, 800), mobile: await fakeShot(390, 800) };
+
+const contrastCheck = () => {
+  const parse = (c) => { let m = c.match(/[\d.]+/g).map(Number); if (c.startsWith("color(")) m = m.map((v, i) => (i < 3 ? v * 255 : v)); return m; };
+  const lum = (c) => { const [r, g, b] = parse(c).slice(0, 3).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const alpha = (c) => { const m = parse(c); return m.length > 3 ? m[3] : 1; };
+  const bad = [], seen = new Set();
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const n = walker.currentNode, e = n.parentElement;
+    if (!n.textContent.trim() || seen.has(e) || e.closest("svg,[aria-hidden=true],.skel,.copy-ta")) continue;
+    seen.add(e);
+    const r = e.getBoundingClientRect(); if (!r.width || !r.height) continue;
+    const cs = getComputedStyle(e); if (cs.visibility === "hidden" || Number(cs.opacity) < 0.5) continue;
+    let bg = null, x = e;
+    while (x) { const b = getComputedStyle(x).backgroundColor; if (b && alpha(b) > 0.9) { bg = b; break; } x = x.parentElement; }
+    bg = bg || getComputedStyle(document.documentElement).backgroundColor;
+    const a = lum(cs.color), b = lum(bg), ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    const large = parseFloat(cs.fontSize) >= 24 || (parseFloat(cs.fontSize) >= 18.66 && Number(cs.fontWeight) >= 700);
+    if (ratio < (large ? 3 : 4.5)) bad.push(`${ratio.toFixed(2)} « ${n.textContent.trim().slice(0, 40)} »`);
+  }
+  return bad;
+};
+// Cibles de moins de 44 px. Un lien de ligne compte pour toute la ligne qu'il couvre.
+const tapCheck = () => Array.from(document.querySelectorAll("button, a[href], input, select, summary, [role=menuitem], [role=option]"))
+  .filter((e) => !e.classList.contains("skip") && e.offsetParent && !e.closest("[hidden]"))
+  .map((e) => [e, e.classList.contains("row-title") ? e.closest(".row").getBoundingClientRect() : e.getBoundingClientRect()])
+  .filter(([, r]) => r.width && (r.height < 43.5 || r.width < 43.5))
+  .map(([e, r]) => `${Math.round(r.width)}×${Math.round(r.height)} ${e.tagName.toLowerCase()} « ${(e.textContent || e.getAttribute("aria-label") || e.placeholder || "").trim().slice(0, 30)} »`);
+
+async function open(size, scheme, opts) {
+  const ctx = await browser.newContext({ ...sizes[size], colorScheme: scheme });
+  const page = await ctx.newPage();
+  const calls = [];
+  page.on("console", (m) => { if (m.type() === "error" && !/Failed to load resource/.test(m.text())) problems.push(`${opts.name}/${size}/${scheme} console : ${m.text()}`); });
+  page.on("pageerror", (e) => problems.push(`${opts.name}/${size}/${scheme} exception : ${e.message}`));
+  await page.route("**/api/**", async (route) => {
+    const req = route.request(), u = new URL(req.url()).pathname;
+    calls.push(req.method() + " " + u);
+    if (opts.down && u !== "/api/login") return route.fulfill({ status: 502, body: "Bad Gateway", contentType: "text/html" });
+    if (u === "/api/login") return route.fulfill({ json: { token: "jeton-fictif" } });
+    if (req.headers().authorization !== "Bearer jeton-fictif") return route.fulfill({ status: 401, json: { error: "connexion requise" } });
+    if (u === "/api/previews") {
+      if (opts.delay) await new Promise((r) => setTimeout(r, 60000));
+      if (opts.fail) return route.fulfill({ status: 500, json: { error: "database is locked" } });
+      return route.fulfill({ json: opts.list });
+    }
+    let m = u.match(/^\/api\/previews\/([^/]+)\/checks\/[^/]+\/(\d)$/);
+    if (m) return route.fulfill({ body: m[2] === "0" ? shots.ordinateur : shots.mobile, contentType: "image/png" });
+    m = u.match(/^\/api\/previews\/([^/]+)\/logs$/);
+    if (m) return route.fulfill({ body: m[1].includes("stripe") ? logs : "=== up ===\n[preview] prêt : répond sur /\n12:00:01 [vite] hmr update /src/panier.ts\n", contentType: "text/plain" });
+    m = u.match(/^\/api\/previews\/([^/]+)\/(reload|stop|delete|check)$/);
+    if (m) { await new Promise((r) => setTimeout(r, 400)); return route.fulfill({ status: m[2] === "reload" ? 202 : 200, json: { ok: true, ...opts.list.find((p) => p.id === m[1]) } }); }
+    m = u.match(/^\/api\/previews\/([^/]+)\/builds\//);
+    if (m) return route.fulfill({ json: { url: "/dl/fictif" } });
+    return route.fulfill({ status: 404, json: { error: "inconnu" } });
+  });
+  await page.route("**/dl/**", (r) => r.fulfill({ body: "binaire", headers: { "Content-Disposition": "attachment; filename=x" } }));
+  await page.goto(UI + "/" + (opts.hash || ""));
+  if (!opts.noLogin) {
+    await page.fill("#pw", "fictif");
+    await page.click("button[type=submit]");
+    await page.waitForTimeout(opts.delay ? 800 : 900);
+  }
+  return { ctx, page, calls };
+}
+
+async function scene(name, size, scheme, opts) {
+  const { ctx, page } = await open(size, scheme, { ...opts, name });
+  if (opts.act) await opts.act(page);
+  await page.screenshot({ path: `${out}/${name}-${size}-${scheme}.png`, fullPage: !opts.act });
+  for (const c of await page.evaluate(contrastCheck)) problems.push(`${name}-${size}-${scheme} contraste ${c}`);
+  if (size === "mobile") for (const t of await page.evaluate(tapCheck)) problems.push(`${name}-${size} cible ${t}`);
+  await ctx.close();
+}
+
+const list = previews;
+const failed = list[1].id, artifact = list[5].id, live = list[0].id;
+const scenes = [
+  ["1-connexion", { noLogin: true, list }],
+  ["2-accueil", { list }],
+  ["3-detail-echec", { list, hash: "#/p/" + failed }],
+  ["4-detail-build", { list, hash: "#/p/" + artifact }],
+  ["5-vide", { list: [] }],
+  ["6-chargement", { list, delay: true }],
+  ["7-daemon-injoignable", { list, down: true }],
+  ["8-vingt", { list: twenty() }],
+  ["9-echec-chargement", { list, fail: true }],
+  ["10-detail-en-ligne", { list, hash: "#/p/" + live }],
+  ["11-detail-erreurs-page", { list, hash: "#/p/" + list[3].id }],
+  ["12-branche-longue", { list: [longBranch, ...list], hash: "#/p/" + longBranch.id }],
+];
+for (const size of ["ordinateur", "mobile"]) for (const scheme of ["light", "dark"]) for (const [n, o] of scenes) await scene(n, size, scheme, o);
+
+// ---- parcours ----
+for (const size of ["ordinateur", "mobile"]) {
+  const tag = (s) => `${s} (${size})`;
+
+  // Accueil trié : à traiter d'abord, état écrit, une action par ligne.
+  let { ctx, page } = await open(size, "light", { list, name: "parcours" });
+  const heads = await page.$$eval(".group h2, .group summary", (h) => h.map((x) => x.textContent));
+  ok(heads[0].startsWith("À traiter") && heads[1].startsWith("En cours"), tag("ordre des groupes : " + heads.join(" / ")));
+  ok((await page.$$eval(".group-todo .branch", (b) => b.map((x) => x.textContent))).includes("feature/paiement-stripe"), tag("la preview en échec est à traiter"));
+  ok(await page.$$eval(".row", (rs) => rs.every((r) => r.querySelectorAll(".row-act > *").length === 1)), tag("une seule action par ligne"));
+  ok(await page.$$eval(".status", (s) => s.every((x) => x.textContent.trim().length > 2)), tag("chaque état est écrit"));
+  await page.waitForTimeout(400);
+  ok(await page.$eval(".group-live .thumb img", (i) => i.complete && i.naturalWidth > 0 && i.src.startsWith("blob:")), tag("miniature chargée avec le jeton"));
+
+  // Le focus reste en place pendant les mises à jour automatiques.
+  await page.focus(".group-live .row-title");
+  const k = await page.evaluate(() => document.activeElement.dataset.k);
+  await page.evaluate(() => { window.__marker = document.querySelector(".group-live .row-title"); });
+  await page.waitForTimeout(3600);
+  ok(await page.evaluate((k) => document.activeElement.dataset.k === k, k), tag("focus gardé après une mise à jour"));
+
+  // Ctrl+K : recherche, flèches, Entrée.
+  await page.keyboard.press("Control+k");
+  ok(await page.isVisible("dialog.palette"), tag("Ctrl+K ouvre la recherche"));
+  await page.keyboard.type("strip");
+  ok((await page.$$("dialog.palette [role=option]")).length === 1, tag("la recherche filtre"));
+  if (size === "ordinateur") await page.screenshot({ path: `${out}/p-recherche-${size}.png` });
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(500);
+  ok(page.url().endsWith("#/p/" + failed), tag("Entrée ouvre la preview"));
+  ok(await page.evaluate(() => document.activeElement.tagName === "H1"), tag("le focus va sur le titre du détail"));
+
+  // Erreur utile en haut, et copie en http.
+  await page.waitForTimeout(500);
+  const line = await page.textContent(".err-line"), at = await page.textContent(".err-at");
+  ok(line.includes("TypeError: Cannot read properties of undefined"), tag("ligne d'erreur utile : " + line));
+  ok(at.includes("src/paiement.ts:14:43"), tag("endroit du code : " + at));
+  ok(!(await page.evaluate(() => window.isSecureContext)), tag("page en http (contexte non sécurisé)"));
+  await page.click("text=Copier l'erreur");
+  await page.waitForTimeout(150);
+  ok((await page.textContent(".err-acts button")).includes("Copié"), tag("copie en http"));
+  ok(await page.isVisible(".toast"), tag("toast après la copie"));
+
+  // Journal : recherche et pause.
+  await page.fill(".log-search", "trim");
+  await page.waitForTimeout(100);
+  ok((await page.textContent(".log-count")).includes("2 lignes"), tag("recherche dans le journal : " + await page.textContent(".log-count")));
+  await page.press(".log-search", "Enter");
+  ok((await page.textContent(".log-count")).includes("1 sur 2"), tag("Entrée passe au résultat suivant"));
+  await page.click(".log-tools [aria-pressed]");
+  ok((await page.getAttribute(".log-tools [aria-pressed]", "aria-pressed")) === "true", tag("pause du journal"));
+  if (size === "mobile") await page.screenshot({ path: `${out}/p-journal-${size}.png` });
+
+  // Menu au clavier ; Arrêter sans confirmation ; Supprimer avec.
+  await ctx.close();
+  ({ ctx, page } = await open(size, "light", { list, name: "parcours", hash: "#/p/" + live }));
+  const calls = [];
+  page.on("request", (r) => { if (r.method() === "POST") calls.push(new URL(r.url()).pathname); });
+  await page.focus("[aria-label='Autres actions']");
+  await page.keyboard.press("Enter");
+  ok(await page.evaluate(() => document.activeElement.getAttribute("role") === "menuitem"), tag("Entrée ouvre le menu et y met le focus"));
+  await page.keyboard.press("Escape");
+  ok(await page.evaluate(() => document.activeElement.getAttribute("aria-label") === "Autres actions"), tag("Échap ferme le menu et rend le focus"));
+  await page.click("[aria-label='Autres actions']");
+  if (size === "ordinateur") await page.screenshot({ path: `${out}/p-menu-${size}.png` });
+  await page.click("[role=menuitem]:has-text('Arrêter')");
+  await page.waitForTimeout(600);
+  ok(!(await page.isVisible("dialog")) && calls.some((c) => c.endsWith("/stop")), tag("Arrêter sans confirmation"));
+  await page.click("[aria-label='Autres actions']");
+  await page.click("[role=menuitem]:has-text('QR code')");
+  ok(await page.isVisible("dialog.dialog-qr svg"), tag("QR code affiché"));
+  if (size === "mobile") await page.screenshot({ path: `${out}/p-qr-${size}.png` });
+  await page.keyboard.press("Escape");
+  await page.click("[aria-label='Autres actions']");
+  await page.click("[role=menuitem]:has-text('Supprimer')");
+  ok(await page.isVisible("dialog >> text=Supprimer la preview ?") && !calls.some((c) => c.endsWith("/delete")), tag("Supprimer demande confirmation"));
+  if (size === "mobile") await page.screenshot({ path: `${out}/p-supprimer-${size}.png` });
+  await page.click("dialog button.btn-danger");
+  await page.waitForTimeout(700);
+  ok(calls.some((c) => c.endsWith("/delete")) && !page.url().includes("#/p/"), tag("suppression confirmée, retour à l'accueil"));
+
+  // Retour immédiat : le bouton travaille pendant l'appel.
+  await page.goto(UI + "/#/p/" + live);
+  await ctx.close();
+  ({ ctx, page } = await open(size, "light", { list, name: "parcours", hash: "#/p/" + live }));
+  await page.click("[data-k=check]");
+  ok((await page.textContent("[data-k=check]")).includes("Vérification…") && await page.isDisabled("[data-k=check]"), tag("bouton occupé pendant l'action"));
+  await page.waitForTimeout(700);
+  ok(await page.isVisible(".toast"), tag("toast après l'action"));
+  await ctx.close();
+}
+
+await browser.close();
+console.log(`${checks} vérifications, ${problems.length} problème(s)`);
+if (problems.length) { console.log(problems.join("\n")); process.exitCode = 1; }

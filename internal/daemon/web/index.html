@@ -1,63 +1,19 @@
 <!doctype html>
-<html lang="fr">
+<html lang="fr" data-theme="auto">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
 <title>preview</title>
-<link rel="stylesheet" href="/app.css">
-<script src="/app.js" defer></script>
+<link rel="stylesheet" href="app.css">
+<script src="qr.js" defer></script>
+<script src="app.js" defer></script>
 </head>
 <body>
-<header class="top">
-  <a href="#/" class="brand">preview</a>
-  <button id="logout" class="link" hidden>Se déconnecter</button>
-</header>
-
-<main>
-  <section id="login" hidden>
-    <form id="login-form" class="card narrow">
-      <h1>Connexion</h1>
-      <label for="password">Mot de passe</label>
-      <input id="password" type="password" autocomplete="current-password" required>
-      <button type="submit">Se connecter</button>
-      <p id="login-error" class="error" role="alert"></p>
-    </form>
-  </section>
-
-  <section id="list" hidden>
-    <p id="list-empty" class="muted" hidden>Aucune preview. Lance <code>preview up</code> dans un projet.</p>
-    <div id="projects"></div>
-  </section>
-
-  <section id="detail" hidden>
-    <a href="#/" class="back">← Toutes les previews</a>
-    <div class="card">
-      <div class="title-row">
-        <h1 id="d-id"></h1>
-        <span id="d-state" class="state"></span>
-      </div>
-      <dl id="d-info" class="info"></dl>
-      <p id="d-error" class="error"></p>
-      <div class="actions">
-        <a id="d-open" class="button" target="_blank" rel="noopener noreferrer" hidden>Ouvrir</a>
-        <button id="d-reload">Relancer</button>
-        <button id="d-stop" class="secondary">Arrêter</button>
-      </div>
-      <p id="d-msg" class="muted" role="status"></p>
-    </div>
-    <div id="d-builds" class="card" hidden>
-      <h2>Builds</h2>
-      <div id="d-builds-list"></div>
-    </div>
-    <div class="card">
-      <div class="title-row">
-        <h2>Journal</h2>
-        <label class="inline"><input id="d-follow" type="checkbox" checked> suivre</label>
-      </div>
-      <pre id="d-logs" class="logs"></pre>
-    </div>
-  </section>
-</main>
+<a class="skip" href="#main">Aller au contenu</a>
+<header class="top" id="top"></header>
+<main id="main" tabindex="-1"><noscript>L'interface a besoin de JavaScript.</noscript></main>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 </body>
 </html>

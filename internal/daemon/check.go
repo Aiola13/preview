@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -179,4 +180,75 @@ func (d *Daemon) pruneChecks(label string) {
 			_ = os.RemoveAll(it.Target)
 		}
 	}
+}
+
+// checkID : le nom horodaté d'un dossier de vérification, rien d'autre.
+var checkID = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}\.[0-9]{3}$`)
+
+// readCheck lit le rapport d'une vérification de la preview.
+func (d *Daemon) readCheck(label, id string) (*api.CheckReport, string, error) {
+	if !checkID.MatchString(id) {
+		return nil, "", errors.New("vérification inconnue")
+	}
+	dir := filepath.Join(d.checksDir, label, id)
+	raw, err := os.ReadFile(filepath.Join(dir, "report.json"))
+	if err != nil {
+		return nil, "", err
+	}
+	var rep api.CheckReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		return nil, "", err
+	}
+	return &rep, dir, nil
+}
+
+// lastCheck résume la vérification la plus récente qui a produit un rapport.
+func (d *Daemon) lastCheck(p *store.Preview) *api.CheckSummary {
+	runs, err := os.ReadDir(filepath.Join(d.checksDir, p.Label))
+	if err != nil {
+		return nil
+	}
+	for i := len(runs) - 1; i >= 0; i-- { // ReadDir trie par nom : horodatage croissant
+		id := runs[i].Name()
+		rep, _, err := d.readCheck(p.Label, id)
+		if err != nil {
+			continue
+		}
+		at, _ := time.ParseInLocation("20060102-150405.000", id, time.Local)
+		s := &api.CheckSummary{ID: id, At: at, Items: []*api.CheckItem{}, Shots: []*api.CheckShot{}}
+		for n, pg := range rep.Pages {
+			s.Errors += len(pg.Errors)
+			s.Warnings += len(pg.Warnings)
+			for _, m := range pg.Errors {
+				if len(s.Items) < 10 {
+					s.Items = append(s.Items, &api.CheckItem{Kind: m.Kind, Text: m.Text, URL: m.URL, Path: pg.Path, Viewport: pg.Viewport})
+				}
+			}
+			if pg.Screenshot != "" {
+				s.Shots = append(s.Shots, &api.CheckShot{Page: n, Path: pg.Path, Viewport: pg.Viewport})
+			}
+		}
+		return s
+	}
+	return nil
+}
+
+// checkShot donne le chemin d'une capture, seulement si c'est un fichier
+// ordinaire rangé dans le dossier de cette vérification.
+func (d *Daemon) checkShot(p *store.Preview, id string, page int) (string, error) {
+	rep, dir, err := d.readCheck(p.Label, id)
+	if err != nil {
+		return "", errors.New("vérification inconnue")
+	}
+	if page < 0 || page >= len(rep.Pages) || rep.Pages[page].Screenshot == "" {
+		return "", errors.New("capture inconnue")
+	}
+	f := filepath.Clean(rep.Pages[page].Screenshot)
+	if filepath.Dir(f) != dir || filepath.Ext(f) != ".png" {
+		return "", errors.New("capture hors de son dossier")
+	}
+	if fi, err := os.Lstat(f); err != nil || !fi.Mode().IsRegular() {
+		return "", errors.New("capture introuvable")
+	}
+	return f, nil
 }

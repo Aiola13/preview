@@ -173,9 +173,13 @@ Nettoie les noms pour obtenir un label DNS valide de 63 caractères au plus, ave
 
 Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée dans le binaire. Pas de framework JavaScript.
 
-- Liste par projet : branche, type, état, mémoire, dernière activité, lien.
-- Détail : logs en direct, boutons relancer et arrêter, builds à télécharger.
-- Utilisable sur téléphone.
+- Accueil trié : à traiter (échec, erreurs relevées par `preview check`), en cours, arrêtées. Chaque ligne : projet, branche, état écrit en toutes lettres, miniature de la dernière vérification, une seule action principale.
+- Détail : l'erreur utile en haut avec un bouton copier, logs en direct avec recherche et pause, builds à télécharger, captures ordinateur et mobile, QR code de l'adresse, menu pour le reste (relancer, arrêter, vérifier, copier, supprimer).
+- Recherche Ctrl+K. États dessinés : chargement, vide, échec du chargement, daemon injoignable.
+- Thèmes clair et sombre, une seule couleur d'accent, couleur d'état toujours accompagnée d'un texte. Contraste WCAG AA, utilisable au clavier, cibles de 44 px sur téléphone.
+- Chaque clic donne un retour immédiat. Seule la suppression demande confirmation ; elle fait comme `preview down` et ne touche pas au worktree.
+- La copie marche en http. Les captures se chargent avec le jeton, jamais par une URL publique.
+- `tests/ui/ui.mjs` teste chaque état dans Chromium, ordinateur et mobile, avec une API simulée.
 
 ## Sécurité
 

@@ -82,6 +82,33 @@ type Preview struct {
 	LastActivity time.Time `json:"last_activity"`
 	LastError    string    `json:"last_error,omitempty"`
 	Builds       []*Build  `json:"builds,omitempty"`
+
+	LastCheck *CheckSummary `json:"last_check,omitempty"` // interface : dernière vérification
+}
+
+// CheckSummary résume la dernière vérification d'une preview pour l'interface.
+type CheckSummary struct {
+	ID       string       `json:"id"`
+	At       time.Time    `json:"at"`
+	Errors   int          `json:"errors"`
+	Warnings int          `json:"warnings"`
+	Items    []*CheckItem `json:"items"` // les premières erreurs
+	Shots    []*CheckShot `json:"shots"`
+}
+
+type CheckItem struct {
+	Kind     string `json:"kind"`
+	Text     string `json:"text"`
+	URL      string `json:"url,omitempty"`
+	Path     string `json:"path"`
+	Viewport string `json:"viewport"`
+}
+
+// CheckShot : une capture, servie par /api/previews/{id}/checks/{check}/{page}.
+type CheckShot struct {
+	Page     int    `json:"page"`
+	Path     string `json:"path"`
+	Viewport string `json:"viewport"`
 }
 
 type BuildFile struct {

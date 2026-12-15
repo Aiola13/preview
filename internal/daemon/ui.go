@@ -100,6 +100,7 @@ func (u *ui) routes() http.Handler {
 	mux.Handle("GET /{$}", http.FileServerFS(static))
 	mux.Handle("GET /app.js", http.FileServerFS(static))
 	mux.Handle("GET /app.css", http.FileServerFS(static))
+	mux.Handle("GET /qr.js", http.FileServerFS(static))
 	mux.HandleFunc("POST /api/login", u.login)
 	mux.HandleFunc("POST /api/logout", u.auth(u.logout))
 	mux.HandleFunc("GET /api/previews", u.auth(u.list))
@@ -107,6 +108,9 @@ func (u *ui) routes() http.Handler {
 	mux.HandleFunc("POST /api/previews/{id}/reload", u.auth(u.reload))
 	mux.HandleFunc("POST /api/previews/{id}/stop", u.auth(u.stop))
 	mux.HandleFunc("GET /api/previews/{id}/logs", u.auth(u.logs))
+	mux.HandleFunc("POST /api/previews/{id}/check", u.auth(u.check))
+	mux.HandleFunc("GET /api/previews/{id}/checks/{check}/{page}", u.auth(u.shot))
+	mux.HandleFunc("POST /api/previews/{id}/delete", u.auth(u.remove))
 	mux.HandleFunc("POST /api/previews/{id}/builds/{build}/{file}", u.auth(u.ticket))
 	mux.HandleFunc("GET /dl/{ticket}", u.download)
 	return u.guard(mux)
@@ -118,7 +122,7 @@ func (u *ui) routes() http.Handler {
 func (u *ui) guard(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hd := w.Header()
-		hd.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		hd.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		hd.Set("X-Frame-Options", "DENY")
 		hd.Set("X-Content-Type-Options", "nosniff")
 		hd.Set("Referrer-Policy", "no-referrer")
@@ -405,4 +409,55 @@ func (u *ui) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", tk.name))
 	http.ServeContent(w, r, tk.name, fi.ModTime(), f)
+}
+
+// check lance preview check depuis l'interface et attend le résultat (2 min au plus).
+func (u *ui) check(w http.ResponseWriter, r *http.Request) {
+	p := u.preview(w, r)
+	if p == nil {
+		return
+	}
+	resp := u.d.check(r.Context(), api.Request{Path: p.Path})
+	if resp.Check == nil {
+		jsonErr(w, http.StatusConflict, resp.Error)
+		return
+	}
+	jsonOut(w, http.StatusOK, u.d.view(r.Context(), p))
+}
+
+// shot sert une capture de la dernière vérification. Une balise <img> ne peut
+// pas porter l'en-tête Authorization : la page la charge par fetch.
+func (u *ui) shot(w http.ResponseWriter, r *http.Request) {
+	p := u.preview(w, r)
+	if p == nil {
+		return
+	}
+	page, err := strconv.Atoi(r.PathValue("page"))
+	if err != nil {
+		jsonErr(w, http.StatusNotFound, "capture inconnue")
+		return
+	}
+	f, err := u.d.checkShot(p, r.PathValue("check"), page)
+	if err != nil {
+		jsonErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	http.ServeFile(w, r, f)
+}
+
+// remove supprime la preview comme preview down : port, adresse, logs, builds
+// et captures. Le worktree n'est pas touché.
+func (u *ui) remove(w http.ResponseWriter, r *http.Request) {
+	p := u.preview(w, r)
+	if p == nil {
+		return
+	}
+	unlock := u.d.lock(p.Path)
+	defer unlock()
+	if err := u.d.remove(r.Context(), p); err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	jsonOut(w, http.StatusOK, map[string]bool{"ok": true})
 }
