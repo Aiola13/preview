@@ -136,6 +136,25 @@ Variables fournies aux commandes : `PORT`, `PREVIEW_URL`, `PREVIEW_HOST`, `PREVI
 
 `PREVIEW_ID` est unique par worktree. Les projets peuvent s'en servir pour nommer leur base de données et éviter que deux branches partagent les mêmes tables.
 
+Un projet web peut ajouter une section `share`, la seule version que `preview share` ouvre au public :
+
+```yaml
+share:
+  image: docker.io/library/node:22
+  setup: pnpm install --frozen-lockfile && node scripts/seed.js
+  build: pnpm build
+  run: node build/index.js          # écoute sur 0.0.0.0:$PORT dans le conteneur
+  health: /
+  env:
+    DATABASE_URL: file:$PREVIEW_DATA_DIR/test.db
+  env_file: .env.share              # facultatif, jamais .env ni le env_file de dev
+  memory: 1G
+  cpu: 1
+  timeout: 20m                      # setup + build
+```
+
+Variables fournies au partage : `PORT` (8080, dans le conteneur), `PREVIEW_ID` (`<id>-share`), `PREVIEW_DATA_DIR`, `PREVIEW_SHARE=1`, `NODE_ENV=production`, et `PREVIEW_URL`, `PREVIEW_HOST` une fois le lien public connu.
+
 ## Commandes
 
 | Commande | Effet |
@@ -193,6 +212,21 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - cloudflared vient du dépôt apt de Cloudflare (clé vérifiée par son empreinte), sans service global ni mise à jour automatique.
 - Cloudflare met de une à plusieurs minutes à publier un nouveau nom, et parfois ne le publie pas. Le lien n'est donné qu'une fois joignable, vérifié par une IP de Cloudflare sans DNS : demandé trop tôt, un DNS garderait en cache « nom inconnu ». Sans publication en 4 minutes, le tunnel est fermé et un autre ouvert, avec une nouvelle adresse, jusqu'à trois fois. En attendant, le partage est « en préparation ». Quick Tunnel n'a pas de garantie de disponibilité, et son adresse change à chaque lancement.
 - Cloudflare chiffre jusqu'à ses serveurs puis déchiffre : il voit le trafic des partages.
+
+**Version figée.** Un partage ne montre jamais le worktree en cours d'édition ni le serveur de dev.
+
+- `git worktree add --detach --lock` au dernier commit, dans le dossier du partage. Les modifications non commitées ne sont pas partagées, et preview le signale.
+- Sans section `share`, le partage est refusé. `share.run` est refusé s'il reprend `run`, ou s'il lance un serveur de dev : `vite` (sauf `vite build` et `vite preview`), `next dev`, `npm run dev`, `nodemon`, `--watch`, `--reload`, `manage.py runserver`, `flask --debug`, `ng serve`, `NODE_ENV=development`…
+- setup et build, puis run, tournent dans un conteneur Podman sans root, depuis `share.image`. L'application est publiée sur `127.0.0.1:<port>` seulement.
+- Données : `PREVIEW_DATA_DIR` est un dossier vide, créé pour ce partage et effacé avec lui. La base de test s'y crée (SQLite, fichiers) ou se remplit au setup. Jamais la base de dev.
+- Variables : `share.env` et `share.env_file`, jamais `.env`, `.env.local`, `.env.development` ni le `env_file` de dev, même par lien symbolique. Elles passent par un fichier, jamais par la ligne de commande.
+
+**Isolement réseau.** Un conteneur sans root ne voit pas le `127.0.0.1` du VPS, mais il atteint ses autres adresses : `10.77.0.1` (le proxy, donc l'interface et toutes les previews), `169.254.1.2` (le VPS) et `169.254.42.42` (les métadonnées Scaleway). Et systemd n'applique pas `IPAddressDeny` aux unités d'un utilisateur. Sans toucher au pare-feu du VPS, `preview sandbox` fait le tri dans le réseau du conteneur, qui lui appartient :
+
+- les routes vers les adresses privées et locales (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `fc00::/7`…) deviennent injoignables, sauf le relais DNS ;
+- puis le process abandonne toutes ses capacités (il ne peut plus changer ces routes) et lance la commande, sans aucune capacité.
+
+Reste joignable : Internet, pour installer les dépendances et appeler des API publiques. Le test `PREVIEW_SANDBOX_TEST=1` le vérifie depuis un vrai conteneur.
 
 ## Sécurité
 

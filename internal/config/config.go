@@ -53,6 +53,23 @@ type Config struct {
 	Output        []string `yaml:"output"`
 	Timeout       Duration `yaml:"timeout"`
 	Check         Check    `yaml:"check"`
+	Share         *Share   `yaml:"share"`
+}
+
+// Share : la version figée ouverte au public par preview share. Elle tourne
+// dans un conteneur, sans le env_file habituel, avec un dossier de données
+// vide qui n'existe que pour ce partage.
+type Share struct {
+	Image   string            `yaml:"image"`
+	Setup   string            `yaml:"setup"` // dépendances, données de test dans $PREVIEW_DATA_DIR
+	Build   string            `yaml:"build"`
+	Run     string            `yaml:"run"` // doit écouter sur 0.0.0.0:$PORT dans le conteneur
+	Health  string            `yaml:"health"`
+	Env     map[string]string `yaml:"env"`
+	EnvFile string            `yaml:"env_file"`
+	Memory  string            `yaml:"memory"`
+	CPU     float64           `yaml:"cpu"`
+	Timeout Duration          `yaml:"timeout"` // setup + build
 }
 
 // Check : réglages de preview check.
@@ -62,6 +79,7 @@ type Check struct {
 }
 
 var (
+	envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	memoryRe = regexp.MustCompile(`^[1-9][0-9]*[KMGT]?$`)
 	imageRe  = regexp.MustCompile(`^([a-z0-9][a-z0-9.-]*)(:[0-9]+)?/[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(@sha256:[a-f0-9]{64})?$`)
 )
@@ -129,6 +147,21 @@ func (c *Config) defaults() {
 	if c.Timeout.Duration == 0 {
 		c.Timeout.Duration = 20 * time.Minute
 	}
+	if sh := c.Share; sh != nil {
+		sh.Memory = strings.ToUpper(strings.TrimSpace(sh.Memory))
+		if sh.Memory == "" {
+			sh.Memory = "1G"
+		}
+		if sh.CPU == 0 {
+			sh.CPU = 1
+		}
+		if sh.Health == "" {
+			sh.Health = c.Health
+		}
+		if sh.Timeout.Duration == 0 {
+			sh.Timeout.Duration = 20 * time.Minute
+		}
+	}
 }
 
 func (c *Config) validate() error {
@@ -180,10 +213,116 @@ func (c *Config) validate() error {
 			errs = append(errs, fmt.Sprintf("output %q doit être un chemin relatif au projet", o))
 		}
 	}
+	if c.Share != nil {
+		errs = append(errs, c.validateShare()...)
+	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, " ; "))
 	}
 	return nil
+}
+
+func (c *Config) validateShare() []string {
+	sh := c.Share
+	var errs []string
+	if c.Type != TypeWeb {
+		return []string{"share ne s'applique qu'aux projets web"}
+	}
+	if sh.Image == "" {
+		errs = append(errs, "share.image est obligatoire (exemple : docker.io/library/node:22)")
+	} else if !QualifiedImage(sh.Image) {
+		errs = append(errs, fmt.Sprintf("share.image %q : donne le nom complet avec le registre", sh.Image))
+	}
+	run := strings.TrimSpace(sh.Run)
+	switch {
+	case run == "":
+		errs = append(errs, "share.run est obligatoire")
+	case strings.Join(strings.Fields(run), " ") == strings.Join(strings.Fields(c.Run), " "):
+		errs = append(errs, "share.run est la commande de dev (run) : donne la commande de production")
+	default:
+		if why := DevServer(run); why != "" {
+			errs = append(errs, fmt.Sprintf("share.run lance un serveur de dev (%s) : donne la commande de production", why))
+		}
+	}
+	if !strings.HasPrefix(sh.Health, "/") {
+		errs = append(errs, "share.health doit commencer par /")
+	}
+	if !memoryRe.MatchString(sh.Memory) {
+		errs = append(errs, fmt.Sprintf("share.memory invalide %q (exemples : 512M, 2G)", sh.Memory))
+	}
+	if sh.CPU < 0.1 || sh.CPU > 64 {
+		errs = append(errs, fmt.Sprintf("share.cpu invalide %g", sh.CPU))
+	}
+	if sh.EnvFile != "" {
+		f := filepath.Clean(sh.EnvFile)
+		switch {
+		case filepath.IsAbs(sh.EnvFile):
+			errs = append(errs, "share.env_file doit être un chemin relatif au projet")
+		case isUsualEnv(f) || (c.EnvFile != "" && f == filepath.Clean(c.EnvFile)):
+			errs = append(errs, fmt.Sprintf("share.env_file %q : jamais le .env habituel, crée un fichier propre au partage (exemple : .env.share)", sh.EnvFile))
+		}
+	}
+	for k, v := range sh.Env {
+		switch {
+		case !envKeyRe.MatchString(k):
+			errs = append(errs, fmt.Sprintf("share.env : nom invalide %q", k))
+		case k == "PORT" || k == "PATH" || k == "HOME" || strings.HasPrefix(k, "PREVIEW_"):
+			errs = append(errs, fmt.Sprintf("share.env : %s est fourni par preview", k))
+		case k == "NODE_ENV" && v != "production":
+			errs = append(errs, "share.env : NODE_ENV vaut production pour un partage")
+		}
+	}
+	return errs
+}
+
+// isUsualEnv : les fichiers d'environnement de dev usuels, jamais utilisés
+// pour un partage.
+func isUsualEnv(f string) bool {
+	switch filepath.ToSlash(f) {
+	case ".env", ".env.local", ".env.development", ".env.development.local", ".env.dev":
+		return true
+	}
+	return false
+}
+
+var devRes = []struct {
+	re  *regexp.Regexp
+	why string
+}{
+	{regexp.MustCompile(`(^|[\s;&|/])(next|nuxt|nuxi|astro|remix|svelte-kit|vinxi|wrangler)\s+dev\b`), "dev"},
+	{regexp.MustCompile(`(^|[\s;&|])(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start:dev|serve|develop)\b`), "script dev"},
+	{regexp.MustCompile(`(^|[\s;&|/])(nodemon|webpack-dev-server|ts-node-dev|tsx\s+watch)\b`), "rechargement"},
+	{regexp.MustCompile(`(^|\s)--(watch|reload|hot|dev)\b`), "option de dev"},
+	{regexp.MustCompile(`\bmanage\.py\s+runserver\b`), "runserver"},
+	{regexp.MustCompile(`\bflask\s+(--debug\b|run\b.*--debug\b)|\bFLASK_DEBUG=1\b`), "flask debug"},
+	{regexp.MustCompile(`(^|[\s;&|/])(ng|vue-cli-service|hugo|jekyll|gatsby)\s+(serve|server|develop)\b`), "serveur de dev"},
+	{regexp.MustCompile(`\b(webpack|rspack)\s+serve\b`), "serveur de dev"},
+	{regexp.MustCompile(`\bNODE_ENV=development\b`), "NODE_ENV=development"},
+}
+
+// DevServer dit si une commande lance un serveur de dev, et pourquoi.
+// vite et parcel ne sont acceptés que suivis de build ou preview.
+func DevServer(cmd string) string {
+	for _, d := range devRes {
+		if m := d.re.FindString(cmd); m != "" {
+			return strings.TrimSpace(strings.TrimLeft(m, ";&|/ "))
+		}
+	}
+	f := strings.FieldsFunc(cmd, func(r rune) bool { return r == ' ' || r == '\t' || r == ';' || r == '&' || r == '|' })
+	for i, w := range f {
+		base := w[strings.LastIndex(w, "/")+1:]
+		if base != "vite" && base != "parcel" {
+			continue
+		}
+		next := ""
+		if i+1 < len(f) {
+			next = f[i+1]
+		}
+		if next != "build" && next != "preview" {
+			return strings.TrimSpace(base + " " + next)
+		}
+	}
+	return ""
 }
 
 // Template renvoie un preview.yml à compléter.

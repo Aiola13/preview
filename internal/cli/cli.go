@@ -28,6 +28,7 @@ import (
 	"preview/internal/daemon"
 	"preview/internal/daemonconf"
 	"preview/internal/names"
+	"preview/internal/sandbox"
 )
 
 const usage = `preview : environnements de test pour agents IA
@@ -62,6 +63,16 @@ func Main(args []string) int {
 		return 0
 	}
 	name, rest := args[0], args[1:]
+	if name == "sandbox" {
+		// Commande interne, lancée par le daemon dans le conteneur d'un partage :
+		// verrouille le réseau, abandonne les capacités, puis exécute le reste.
+		if len(rest) > 0 && rest[0] == "--" {
+			rest = rest[1:]
+		}
+		err := sandbox.Exec(rest)
+		fmt.Fprintln(os.Stderr, "preview sandbox :", err)
+		return 126
+	}
 	c := &cmd{fs: flag.NewFlagSet("preview "+name, flag.ContinueOnError), stdout: os.Stdout, stderr: os.Stderr}
 	c.fs.SetOutput(os.Stderr)
 	c.fs.BoolVar(&c.json, "json", false, "sortie JSON")

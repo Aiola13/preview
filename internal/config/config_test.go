@@ -83,3 +83,41 @@ func TestCPU(t *testing.T) {
 		}
 	}
 }
+
+func TestShare(t *testing.T) {
+	base := "name: app\ntype: web\nrun: pnpm dev --port $PORT\nenv_file: .env.preview\n"
+	ok := base + "share:\n  image: docker.io/library/node:22\n  setup: pnpm install\n  build: pnpm build\n  run: node build/index.js\n  env:\n    DATABASE_URL: file:$PREVIEW_DATA_DIR/test.db\n  env_file: .env.share\n"
+	c, err := Parse([]byte(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Share.Memory != "1G" || c.Share.CPU != 1 || c.Share.Health != "/" || c.Share.Timeout.Duration == 0 {
+		t.Fatalf("défauts : %+v", c.Share)
+	}
+	for name, tc := range map[string]struct{ yml, want string }{
+		"sans run":        {base + "share:\n  image: docker.io/library/node:22\n", "share.run est obligatoire"},
+		"sans image":      {base + "share:\n  run: node server.js\n", "share.image est obligatoire"},
+		"image courte":    {base + "share:\n  image: node:22\n  run: node server.js\n", "nom complet"},
+		"même run":        {base + "share:\n  image: docker.io/library/node:22\n  run: pnpm  dev --port $PORT\n", "commande de dev (run)"},
+		"vite":            {base + "share:\n  image: docker.io/library/node:22\n  run: npx vite --host 0.0.0.0\n", "serveur de dev (vite --host)"},
+		"next dev":        {base + "share:\n  image: docker.io/library/node:22\n  run: next dev -p $PORT\n", "serveur de dev (next dev)"},
+		"npm run dev":     {base + "share:\n  image: docker.io/library/node:22\n  run: npm run dev\n", "serveur de dev"},
+		"reload":          {base + "share:\n  image: docker.io/library/python:3\n  run: uvicorn app:app --reload\n", "serveur de dev (--reload)"},
+		"runserver":       {base + "share:\n  image: docker.io/library/python:3\n  run: python manage.py runserver 0.0.0.0:$PORT\n", "runserver"},
+		".env":            {base + "share:\n  image: docker.io/library/node:22\n  run: node s.js\n  env_file: ./.env\n", "jamais le .env habituel"},
+		"env_file du dev": {base + "share:\n  image: docker.io/library/node:22\n  run: node s.js\n  env_file: .env.preview\n", "jamais le .env habituel"},
+		"PORT":            {base + "share:\n  image: docker.io/library/node:22\n  run: node s.js\n  env:\n    PORT: \"80\"\n", "PORT est fourni"},
+		"NODE_ENV":        {base + "share:\n  image: docker.io/library/node:22\n  run: node s.js\n  env:\n    NODE_ENV: development\n", "NODE_ENV vaut production"},
+		"artifact":        {"name: a\ntype: artifact\nimage: docker.io/library/golang:1\nbuild: go build\noutput: [a]\nshare:\n  run: ./a\n", "projets web"},
+	} {
+		_, err := Parse([]byte(tc.yml))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s : attendu %q, obtenu %v", name, tc.want, err)
+		}
+	}
+	for _, cmd := range []string{"node build/index.js", "vite preview --host 0.0.0.0 --port $PORT", "npx vite build && npx vite preview", "pnpm start", "gunicorn app:app -b 0.0.0.0:$PORT", "./server --listen :$PORT", "devserver-free"} {
+		if why := DevServer(cmd); why != "" {
+			t.Errorf("%q refusé à tort : %s", cmd, why)
+		}
+	}
+}
