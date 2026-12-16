@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -31,14 +32,66 @@ func TestCheckLocal(t *testing.T) {
 func TestParseQuick(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "log")
 	os.WriteFile(f, []byte("INF Requesting new quick Tunnel on trycloudflare.com...\nINF |  https://tall-ocean-blue-river.trycloudflare.com  |\n"), 0o600)
-	if _, ok := parseQuick(f); ok {
-		t.Fatal("adresse rendue avant la connexion")
+	if u, ok := parseQuick(f); ok || u == "" {
+		t.Fatalf("avant la connexion : %q %v", u, ok)
 	}
 	fh, _ := os.OpenFile(f, os.O_APPEND|os.O_WRONLY, 0)
 	fh.WriteString("INF Registered tunnel connection connIndex=0 location=cdg01 protocol=quic\n")
 	fh.Close()
 	if u, ok := parseQuick(f); !ok || u != "https://tall-ocean-blue-river.trycloudflare.com" {
 		t.Fatalf("adresse lue : %q %v", u, ok)
+	}
+}
+
+// fakeUnits simule systemd : chaque Start écrit un journal de cloudflared
+// avec une nouvelle adresse.
+type fakeUnits struct {
+	starts, stops int
+	log           func(n int) string
+	running       bool
+}
+
+func (f *fakeUnits) Start(_ context.Context, s runner.Spec) error {
+	f.starts++
+	f.running = true
+	return os.WriteFile(s.LogPath, []byte(f.log(f.starts)), 0o600)
+}
+func (f *fakeUnits) Stop(context.Context, string) { f.stops++; f.running = false }
+func (f *fakeUnits) State(context.Context, string) (runner.State, error) {
+	if f.running {
+		return runner.State{Active: "active", Sub: "running"}, nil
+	}
+	return runner.State{Active: "inactive"}, nil
+}
+
+func quickLog(n int) string {
+	return fmt.Sprintf("INF |  https://essai-%d.trycloudflare.com  |\nINF Registered tunnel connection\n", n)
+}
+
+// Un nom jamais publié : on ferme et on rouvre un tunnel, avec une nouvelle adresse.
+func TestQuickRetry(t *testing.T) {
+	u := &fakeUnits{log: quickLog}
+	var retries []int
+	q := &Quick{Units: u, Binary: "/bin/true", Dir: t.TempDir(), Wait: 50 * time.Millisecond, Poll: 10 * time.Millisecond,
+		Probe:   func(_ context.Context, pub string) bool { return pub == "https://essai-2.trycloudflare.com" },
+		OnRetry: func(n int, _ error) { retries = append(retries, n) }}
+	pub, err := q.Open(context.Background(), "x", "http://127.0.0.1:4500", time.Now().Add(time.Hour))
+	if err != nil || pub != "https://essai-2.trycloudflare.com" {
+		t.Fatalf("%q %v", pub, err)
+	}
+	if u.starts != 2 || len(retries) != 1 {
+		t.Fatalf("starts=%d retries=%v", u.starts, retries)
+	}
+
+	// Jamais joignable : trois essais, puis une erreur qui cite les adresses.
+	u = &fakeUnits{log: quickLog}
+	q.Units, q.Probe, q.OnRetry = u, func(context.Context, string) bool { return false }, nil
+	_, err = q.Open(context.Background(), "x", "http://127.0.0.1:4500", time.Now().Add(time.Hour))
+	if err == nil || u.starts != 3 || !strings.Contains(err.Error(), "essai-3.trycloudflare.com pas publiée") {
+		t.Fatalf("starts=%d err=%v", u.starts, err)
+	}
+	if u.running {
+		t.Fatal("tunnel laissé ouvert après l'échec")
 	}
 }
 

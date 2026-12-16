@@ -27,11 +27,15 @@ type Units interface {
 // chaque lancement. Chaque tunnel tourne dans sa propre unité systemd, tuée
 // par systemd à l'expiration même si le daemon est arrêté.
 type Quick struct {
-	Units  Units
-	Binary string // chemin de cloudflared
-	Dir    string // un sous-dossier par tunnel : journal et HOME isolé
-	Slice  string
-	Wait   time.Duration // attente du lien joignable, 4 min par défaut
+	Units    Units
+	Binary   string // chemin de cloudflared
+	Dir      string // un sous-dossier par tunnel : journal et HOME isolé
+	Slice    string
+	Wait     time.Duration // attente du lien joignable, par essai : 4 min par défaut
+	Attempts int           // tunnels essayés avant d'abandonner : 3 par défaut
+	Poll     time.Duration // entre deux vérifications : 2 s par défaut
+	// OnRetry est appelé quand un essai échoue et qu'un autre va commencer.
+	OnRetry func(attempt int, err error)
 	// Probe vérifie qu'une adresse publique répond chez Cloudflare. Par défaut,
 	// une requête envoyée à une IP de Cloudflare, sans passer par le DNS.
 	Probe func(ctx context.Context, public string) bool
@@ -60,13 +64,38 @@ func (q *Quick) Open(ctx context.Context, id, local string, until time.Time) (st
 	if err := checkLocal(local); err != nil {
 		return "", err
 	}
-	left := time.Until(until)
-	if left < time.Minute {
-		return "", errors.New("le partage expire dans moins d'une minute")
-	}
 	if !isExec(q.Binary) {
 		return "", errors.New("cloudflared absent : lance `sudo deploy/install.sh cloudflared`")
 	}
+	attempts := q.Attempts
+	if attempts == 0 {
+		attempts = 3
+	}
+	var errs []string
+	for n := 1; n <= attempts; n++ {
+		if time.Until(until) < time.Minute {
+			return "", errors.New("le partage expire dans moins d'une minute")
+		}
+		pub, err := q.attempt(ctx, id, local, until)
+		if err == nil {
+			return pub, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		// Cloudflare ne publie parfois jamais le nom : un nouveau tunnel, avec
+		// une nouvelle adresse, a ses chances.
+		errs = append(errs, fmt.Sprintf("essai %d : %v", n, err))
+		if q.OnRetry != nil && n < attempts {
+			q.OnRetry(n, err)
+		}
+	}
+	return "", fmt.Errorf("aucun tunnel joignable après %d essais (%s)", attempts, strings.Join(errs, " ; "))
+}
+
+// attempt lance un tunnel et attend que son adresse réponde chez Cloudflare.
+// En cas d'échec, le tunnel est arrêté.
+func (q *Quick) attempt(ctx context.Context, id, local string, until time.Time) (string, error) {
 	dir := q.dir(id)
 	// Un HOME vide : cloudflared refuse un Quick Tunnel s'il trouve ~/.cloudflared/config.yml.
 	home := filepath.Join(dir, "home")
@@ -80,7 +109,7 @@ func (q *Quick) Open(ctx context.Context, id, local string, until time.Time) (st
 		Unit: q.unit(id), Desc: "preview " + id + " : tunnel public", Dir: dir,
 		Argv: []string{q.Binary, "tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:0", "--url", local},
 		Env:  map[string]string{"HOME": home}, Memory: "256M", CPU: 0.5, Slice: q.Slice,
-		LogPath: log, Timeout: left,
+		LogPath: log, Timeout: time.Until(until),
 	})
 	if err != nil {
 		return "", err
@@ -93,11 +122,15 @@ func (q *Quick) Open(ctx context.Context, id, local string, until time.Time) (st
 	if probe == nil {
 		probe = edgeProbe
 	}
+	poll := q.Poll
+	if poll == 0 {
+		poll = 2 * time.Second
+	}
 	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
-		// Cloudflare met une à deux minutes à publier un nouveau nom. Le lien
-		// n'est rendu qu'une fois joignable : demandé trop tôt, un DNS (celui
-		// d'un visiteur ou du VPS) garderait en cache « nom inconnu ».
+		// Cloudflare met de une à plusieurs minutes à publier un nouveau nom.
+		// Le lien n'est rendu qu'une fois joignable : demandé trop tôt, un DNS
+		// (celui d'un visiteur ou du VPS) garderait en cache « nom inconnu ».
 		if pub, ok := parseQuick(log); ok && probe(ctx, pub) {
 			return pub, nil
 		}
@@ -108,12 +141,15 @@ func (q *Quick) Open(ctx context.Context, id, local string, until time.Time) (st
 		case <-ctx.Done():
 			q.Units.Stop(context.Background(), q.unit(id))
 			return "", ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(poll):
 		}
 	}
-	tail := lastLines(log, 5)
+	tail := lastLines(log, 3)
 	q.Units.Stop(context.Background(), q.unit(id))
-	return "", fmt.Errorf("le tunnel ne s'est pas ouvert en %s : %s", wait, tail)
+	if pub, _ := parseQuick(log); pub != "" {
+		return "", fmt.Errorf("%s pas publiée par Cloudflare en %s", pub, wait)
+	}
+	return "", fmt.Errorf("pas d'adresse en %s : %s", wait, tail)
 }
 
 // parseQuick lit l'adresse publique, et attend que cloudflared ait enregistré
@@ -124,10 +160,10 @@ func parseQuick(log string) (string, bool) {
 		return "", false
 	}
 	pub := quickURLRe.Find(data)
-	if pub == nil || !connectedRe.Match(data) {
+	if pub == nil {
 		return "", false
 	}
-	return string(pub), true
+	return string(pub), connectedRe.Match(data)
 }
 
 // edgeProbe envoie une requête au nom public directement à une IP de

@@ -191,7 +191,7 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - Le tunnel ne vise qu'une adresse `http://127.0.0.1:<port>` : la passerelle du partage, jamais l'interface, le daemon ou une autre preview.
 - Chaque tunnel tourne dans sa propre unité systemd, dans `preview.slice`, avec `RuntimeMaxSec` : systemd le coupe à l'expiration même si le daemon est arrêté.
 - cloudflared vient du dépôt apt de Cloudflare (clé vérifiée par son empreinte), sans service global ni mise à jour automatique.
-- Cloudflare met de une à plusieurs minutes à publier un nouveau nom, et parfois ne le publie pas. Le lien n'est donné qu'une fois joignable : demandé trop tôt, un DNS garderait en cache « nom inconnu ». Quick Tunnel n'a pas de garantie de disponibilité, et son adresse change à chaque lancement.
+- Cloudflare met de une à plusieurs minutes à publier un nouveau nom, et parfois ne le publie pas. Le lien n'est donné qu'une fois joignable, vérifié par une IP de Cloudflare sans DNS : demandé trop tôt, un DNS garderait en cache « nom inconnu ». Sans publication en 4 minutes, le tunnel est fermé et un autre ouvert, avec une nouvelle adresse, jusqu'à trois fois. En attendant, le partage est « en préparation ». Quick Tunnel n'a pas de garantie de disponibilité, et son adresse change à chaque lancement.
 - Cloudflare chiffre jusqu'à ses serveurs puis déchiffre : il voit le trafic des partages.
 
 ## Sécurité
