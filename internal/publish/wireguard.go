@@ -31,11 +31,12 @@ type Proxy struct {
 	// OnRequest est appelé à chaque requête vers une preview (dernière activité).
 	OnRequest func(label string)
 
-	ctx     context.Context
-	mu      sync.RWMutex
-	routes  map[string]int                 // label -> port local
-	proxies map[int]*httputil.ReverseProxy // port local -> proxy
-	byPort  map[string]*portListener       // adressage par port : label -> listener
+	ctx      context.Context
+	mu       sync.RWMutex
+	handlers map[string]http.Handler        // label -> servi dans le process (l'interface)
+	routes   map[string]int                 // label -> port local
+	proxies  map[int]*httputil.ReverseProxy // port local -> proxy
+	byPort   map[string]*portListener       // adressage par port : label -> listener
 }
 
 type portListener struct {
@@ -103,16 +104,73 @@ func (p *Proxy) serve(ctx context.Context, addr string, h http.Handler) {
 	}
 }
 
-// guard refuse toute connexion qui ne vient pas du réseau WireGuard.
+// SessionCookie est le cookie de session de l'interface. Le proxy ne le
+// transmet jamais à une preview.
+const SessionCookie = "preview_session"
+
+type clientKey struct{}
+
+// ClientIP rend l'IP de la connexion reçue par le proxy : celle de l'appareil
+// WireGuard, que WireGuard empêche d'usurper. Nil si la requête n'est pas
+// passée par le proxy (listener local de l'interface, tests).
+func ClientIP(r *http.Request) net.IP {
+	ip, _ := r.Context().Value(clientKey{}).(net.IP)
+	return ip
+}
+
+// guard refuse toute connexion qui ne vient pas du réseau WireGuard, retient
+// l'IP de la connexion et jette les en-têtes de transfert envoyés par le
+// client : seule l'IP de la connexion fait foi.
 func (p *Proxy) guard(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		if ip := net.ParseIP(host); ip == nil || (p.Allow != nil && !p.Allow.Contains(ip)) {
+		ip := net.ParseIP(host)
+		if ip == nil || (p.Allow != nil && !p.Allow.Contains(ip)) {
 			http.Error(w, "accès refusé", http.StatusForbidden)
 			return
 		}
-		h.ServeHTTP(w, r)
+		for _, k := range []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-Ip", "Forwarded"} {
+			r.Header.Del(k)
+		}
+		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), clientKey{}, ip)))
 	})
+}
+
+// ServeHTTP passe par les mêmes contrôles que les listeners du proxy (tests).
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p.guard(http.HandlerFunc(p.serveHost)).ServeHTTP(w, r)
+}
+
+// Handle sert un label dans le process, sans repasser par TCP : l'interface
+// garde ainsi l'IP réelle de l'appareil.
+func (p *Proxy) Handle(label string, h http.Handler) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.handlers == nil {
+		p.handlers = map[string]http.Handler{}
+	}
+	p.handlers[label] = h
+}
+
+// stripCookie retire un cookie de l'en-tête Cookie, en gardant les autres.
+func stripCookie(hd http.Header, name string) {
+	var keep []string
+	for _, line := range hd.Values("Cookie") {
+		for _, part := range strings.Split(line, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if n, _, _ := strings.Cut(part, "="); strings.TrimSpace(n) == name {
+				continue
+			}
+			keep = append(keep, part)
+		}
+	}
+	hd.Del("Cookie")
+	if len(keep) > 0 {
+		hd.Set("Cookie", strings.Join(keep, "; "))
+	}
 }
 
 // labelOf extrait l'identifiant de la preview du nom d'hôte demandé.
@@ -133,7 +191,9 @@ func (p *Proxy) serveHost(w http.ResponseWriter, r *http.Request) {
 	label := p.labelOf(r.Host)
 	p.mu.RLock()
 	port, ok := p.routes[label]
+	_, local := p.handlers[label]
 	p.mu.RUnlock()
+	ok = ok || local
 	if !ok {
 		page(w, http.StatusNotFound, "Aucune preview ici",
 			fmt.Sprintf("Aucune preview ne s'appelle « %s ». Lance <code>preview ls</code> pour voir les adresses.", html.EscapeString(label)))
@@ -143,6 +203,13 @@ func (p *Proxy) serveHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, label string, port int) {
+	p.mu.RLock()
+	h := p.handlers[label]
+	p.mu.RUnlock()
+	if h != nil {
+		h.ServeHTTP(w, r)
+		return
+	}
 	if p.OnRequest != nil {
 		p.OnRequest(label)
 	}
@@ -164,6 +231,7 @@ func (p *Proxy) proxyFor(label string, port int) *httputil.ReverseProxy {
 			pr.SetURL(target)
 			pr.Out.Host = pr.In.Host
 			pr.SetXForwarded()
+			stripCookie(pr.Out.Header, SessionCookie)
 		},
 		FlushInterval: -1, // pas de tampon : SSE et réponses en flux
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

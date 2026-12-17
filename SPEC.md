@@ -199,8 +199,10 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - Recherche Ctrl+K. États dessinés : chargement, vide, échec du chargement, daemon injoignable.
 - Thèmes clair et sombre, une seule couleur d'accent, couleur d'état toujours accompagnée d'un texte. Contraste WCAG AA, utilisable au clavier, cibles de 44 px sur téléphone.
 - Chaque clic donne un retour immédiat. Seule la suppression demande confirmation ; elle fait comme `preview down` et ne touche pas au worktree.
-- La copie marche en http. Les captures se chargent avec le jeton, jamais par une URL publique.
+- La copie marche en http. Les captures se chargent par l'API authentifiée, jamais par une URL publique.
+- Connexion gardée 30 jours sur l'appareil. Page « Sessions ouvertes » (menu) : navigateur, IP WireGuard, dernière activité, expiration ; déconnexion d'une session à distance, ou de toutes les autres. Une session déconnectée perd aussitôt ses flux en cours (journal en direct).
 - `tests/ui/ui.mjs` teste chaque état dans Chromium, ordinateur et mobile, avec une API simulée.
+- `tests/ui/session.mjs` sert l'interface derrière le vrai proxy, avec une preview hostile ouverte dans le même navigateur : fetch, formulaire, image, script, WebSocket vers l'API, tous refusés côté serveur, cookie jamais transmis à la preview ; la session survit à la fermeture du navigateur et au redémarrage du daemon.
 
 ## Partage public
 
@@ -258,7 +260,16 @@ Reste joignable : Internet, pour installer les dépendances et appeler des API p
 - Rien n'écoute sur l'IP publique, sauf SSH et WireGuard. Le groupe de sécurité Scaleway bloque aussi les autres ports entrants. Vérifie-le depuis l'extérieur du VPS.
 - Les previews écoutent sur `127.0.0.1` uniquement.
 - L'interface demande un mot de passe, même derrière WireGuard.
-- Les previews partagent le site de l'interface (sous-domaine ou autre port) et exécutent du code écrit par des agents. Une page de preview ne doit pas pouvoir piloter l'interface : vérification stricte de l'en-tête `Origin`, port compris, sur toute action. Les cookies ne sont pas isolés par port : n'utilise pas de cookie de session, mais un jeton gardé en mémoire par la page et envoyé dans un en-tête.
+- Les previews partagent le site de l'interface et exécutent du code écrit par des agents. Une page de preview ne doit pas pouvoir piloter l'interface ni lire son API :
+  - `Origin` exact, port compris, sur toute action et tout WebSocket ;
+  - en-tête `X-Preview-UI` exigé sur toute requête authentifiée par cookie : une balise, un formulaire ou un `fetch` en `no-cors` ne peuvent pas le poser, et un `fetch` d'une autre origine qui le pose est bloqué par le navigateur (CORS jamais accordé). `Sec-Fetch-Site` est vérifié en plus quand le navigateur l'envoie, ce qu'il ne fait pas en http.
+- **Connexion persistante.** Cookie `preview_session` de 30 jours : HttpOnly, SameSite=Strict, `Path=/`, sans attribut `Domain`, donc limité au nom d'hôte de l'interface.
+  - Le daemon ne garde que son SHA-256, dans SQLite : la session survit à la fermeture du navigateur et au redémarrage du daemon.
+  - Il est lié à l'IP WireGuard de l'appareil qui l'a obtenu. Présenté depuis une autre IP, il est refusé et la session est fermée.
+  - Cette IP est celle de la connexion reçue par le proxy, qui sert l'interface dans le même process. Elle n'est jamais lue dans un en-tête : le proxy jette `X-Forwarded-*` et `Forwarded` venus du client.
+  - Le proxy retire ce cookie de toute requête vers une preview.
+  - Un cookie ne distingue pas les ports : si l'interface est servie par IP et port (`addressing: port`), pas de cookie. Elle demande alors son propre nom d'hôte, et chaque onglet se connecte par un jeton gardé en mémoire.
+  - Le listener local (`127.0.0.1:<ui_port>`, pour la CLI et les tests) ne connaît pas l'IP de l'appareil : jeton seulement, cookie ignoré.
 - L'interface n'accepte aucune commande libre : seulement les actions prévues, sur des previews connues.
 - `output` ne peut pas désigner un fichier hors du worktree, y compris par lien symbolique.
 - Aucun secret de production sur ce VPS.
@@ -320,6 +331,7 @@ Arrête-toi à la fin de chaque étape et montre ce qui fonctionne.
 - [ ] Une preview qui sature le CPU reste à sa limite, et des previews qui saturent toutes ensemble restent sous la limite commune : SSH, l'interface et une preview au repos répondent sans délai.
 - [ ] Un scan TCP externe de l'IP publique ne montre que SSH.
 - [ ] L'interface et les previews répondent avec WireGuard actif, et ne répondent plus une fois coupé.
+- [ ] La connexion à l'interface survit à la fermeture du navigateur et au redémarrage du daemon ; son cookie ne vaut que depuis l'appareil qui l'a obtenu ; une page de preview ne peut ni appeler l'API ni ouvrir un WebSocket vers elle.
 - [ ] Un partage, ouvert depuis Internet sans WireGuard : sans mot de passe, refus ; mauvais mot de passe, refus puis blocage après 5 essais ; avec le mot de passe, la version figée seulement. L'interface, l'API du daemon et les autres previews ne sont pas joignables par son lien, quel que soit le chemin ou l'en-tête.
 - [ ] Un partage expiré refuse l'accès, même daemon arrêté ou redémarré, puis le daemon l'efface (worktree, données, ports).
 - [ ] La version partagée ne joint ni `10.77.0.1`, ni le VPS, ni les métadonnées du fournisseur.

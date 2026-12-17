@@ -42,19 +42,28 @@ const (
 // ui sert l'interface web sur 127.0.0.1:<ui_port>. Le proxy la publie sous
 // http://dev.<base_domain>.
 //
+// Le proxy sert l'interface dans le process (l'IP réelle de l'appareil reste
+// connue) ; le listener local sert la CLI et les tests.
+//
 // Les previews exécutent du code écrit par des agents et partagent le site de
-// l'interface. D'où : pas de cookie, un jeton gardé en mémoire par la page et
-// envoyé dans l'en-tête Authorization ; Host et Origin vérifiés strictement,
-// port compris ; seulement des actions prévues, sur des previews connues.
+// l'interface. D'où : Host et Origin vérifiés strictement, port compris, sur
+// toute action et tout WebSocket ; seulement des actions prévues, sur des
+// previews connues. Connexion par cookie lié à l'IP WireGuard (session.go)
+// quand la page passe par le proxy, sinon par un jeton gardé en mémoire.
 type ui struct {
-	d       *Daemon
-	hosts   map[string]bool // valeurs acceptées pour l'en-tête Host
-	origins map[string]bool // valeurs acceptées pour l'en-tête Origin
+	d          *Daemon
+	hosts      map[string]bool // valeurs acceptées pour l'en-tête Host
+	origins    map[string]bool // valeurs acceptées pour l'en-tête Origin
+	publicHost string          // nom d'hôte de l'interface derrière le proxy
+	byPort     bool
 
-	mu      sync.Mutex
-	tokens  map[string]time.Time // jeton -> expiration
-	tickets map[string]ticket    // téléchargement à usage unique
-	fails   []time.Time
+	mu         sync.Mutex
+	tokens     map[string]time.Time // jeton -> expiration
+	tickets    map[string]ticket    // téléchargement à usage unique
+	fails      []time.Time
+	sessions   map[string]*store.Session // cache : hash du cookie -> session
+	streams    map[string]map[int]context.CancelFunc
+	nextStream int
 }
 
 type ticket struct {
@@ -65,10 +74,13 @@ type ticket struct {
 
 func (d *Daemon) startUI(ctx context.Context) error {
 	u := &ui{d: d, hosts: map[string]bool{}, origins: map[string]bool{},
-		tokens: map[string]time.Time{}, tickets: map[string]ticket{}}
+		tokens: map[string]time.Time{}, tickets: map[string]ticket{},
+		sessions: map[string]*store.Session{}, streams: map[string]map[int]context.CancelFunc{},
+		byPort: d.conf.Addressing == daemonconf.AddrPort}
 	local := []string{"127.0.0.1:" + strconv.Itoa(d.uiPort), "localhost:" + strconv.Itoa(d.uiPort)}
 	pubURL, _ := d.pub.URL(publish.Route{Label: uiLabel, Port: d.uiPort})
 	publicHost := strings.TrimPrefix(pubURL, "http://") // avec son port s'il n'est pas 80
+	u.publicHost = strings.ToLower(publicHost)
 	for _, h := range append(local, publicHost) {
 		u.hosts[h] = true
 		u.origins["http://"+h] = true
@@ -77,7 +89,14 @@ func (d *Daemon) startUI(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: u.routes(), ReadHeaderTimeout: 10 * time.Second}
+	handler := u.routes()
+	if px, ok := d.pub.(*publish.Proxy); ok {
+		px.Handle(uiLabel, handler)
+	}
+	if u.byPort {
+		log.Printf("interface web : servie par IP et port, sans connexion persistante (un cookie partirait aussi vers les previews)")
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -103,6 +122,10 @@ func (u *ui) routes() http.Handler {
 	mux.Handle("GET /qr.js", http.FileServerFS(static))
 	mux.HandleFunc("POST /api/login", u.login)
 	mux.HandleFunc("POST /api/logout", u.auth(u.logout))
+	mux.HandleFunc("GET /api/session", u.auth(u.me))
+	mux.HandleFunc("GET /api/sessions", u.auth(u.listSessions))
+	mux.HandleFunc("POST /api/sessions/{sid}/revoke", u.auth(u.revokeSession))
+	mux.HandleFunc("POST /api/sessions/revoke-others", u.auth(u.revokeOthers))
 	mux.HandleFunc("GET /api/previews", u.auth(u.list))
 	mux.HandleFunc("GET /api/previews/{id}", u.auth(u.get))
 	mux.HandleFunc("POST /api/previews/{id}/reload", u.auth(u.reload))
@@ -142,6 +165,11 @@ func (u *ui) guard(h http.Handler) http.Handler {
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && origin == "" {
+			http.Error(w, "origine absente", http.StatusForbidden)
+			return
+		}
+		// Un navigateur envoie toujours Origin à l'ouverture d'un WebSocket.
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && origin == "" {
 			http.Error(w, "origine absente", http.StatusForbidden)
 			return
 		}
@@ -203,11 +231,23 @@ func (u *ui) login(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusUnauthorized, "mot de passe incorrect")
 		return
 	}
+	if ok, _ := u.cookieAllowed(r); ok {
+		if err := u.openSession(w, r); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		jsonOut(w, http.StatusOK, map[string]any{"session": true, "expires_at": time.Now().Add(sessionTTL)})
+		return
+	}
 	tok := randomHex(32)
 	u.mu.Lock()
 	u.tokens[tok] = time.Now().Add(tokenTTL)
 	u.mu.Unlock()
-	jsonOut(w, http.StatusOK, map[string]string{"token": tok})
+	out := map[string]string{"token": tok}
+	if _, why := u.cookieAllowed(r); publish.ClientIP(r) != nil {
+		out["notice"] = why
+	}
+	jsonOut(w, http.StatusOK, out)
 }
 
 func bearer(r *http.Request) string {
@@ -218,29 +258,46 @@ func bearer(r *http.Request) string {
 	return tok
 }
 
+// auth accepte un jeton (en-tête Authorization) ou le cookie de session.
 func (u *ui) auth(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := bearer(r)
-		u.mu.Lock()
-		ok := false
-		for t, exp := range u.tokens {
-			if subtle.ConstantTimeCompare([]byte(t), []byte(tok)) == 1 && time.Now().Before(exp) {
-				ok = true
+		if tok := bearer(r); tok != "" {
+			u.mu.Lock()
+			ok := false
+			for t, exp := range u.tokens {
+				if subtle.ConstantTimeCompare([]byte(t), []byte(tok)) == 1 && time.Now().Before(exp) {
+					ok = true
+				}
 			}
-		}
-		u.mu.Unlock()
-		if tok == "" || !ok {
-			jsonErr(w, http.StatusUnauthorized, "connexion requise")
+			u.mu.Unlock()
+			if !ok {
+				jsonErr(w, http.StatusUnauthorized, "connexion requise")
+				return
+			}
+			h(w, r)
 			return
 		}
-		h(w, r)
+		s, err := u.cookieSession(w, r)
+		if err != nil {
+			jsonErr(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		ctx, cancel := context.WithCancel(context.WithValue(r.Context(), sessKey{}, s))
+		defer cancel()
+		defer u.track(s.ID, cancel)()
+		h(w, r.WithContext(ctx))
 	}
 }
 
 func (u *ui) logout(w http.ResponseWriter, r *http.Request) {
-	u.mu.Lock()
-	delete(u.tokens, bearer(r))
-	u.mu.Unlock()
+	if s := sessionOf(r); s != nil {
+		u.closeSession(s.ID, "déconnexion")
+		clearCookie(w)
+	} else {
+		u.mu.Lock()
+		delete(u.tokens, bearer(r))
+		u.mu.Unlock()
+	}
 	jsonOut(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -253,6 +310,7 @@ func (u *ui) sweep(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		u.sweepSessions()
 		now := time.Now()
 		u.mu.Lock()
 		for k, exp := range u.tokens {

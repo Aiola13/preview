@@ -79,3 +79,62 @@ func TestProxy(t *testing.T) {
 		t.Errorf("après Unpublish : %d", rec.Code)
 	}
 }
+
+func TestProxyClientAndCookie(t *testing.T) {
+	var got http.Header
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+	}))
+	defer backend.Close()
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(backend.URL, "http://"))
+	port, _ := strconv.Atoi(portStr)
+	_, allow, _ := net.ParseCIDR("10.77.0.0/24")
+	p := &Proxy{ListenIP: "127.0.0.1", HTTPPort: 1, BaseDomain: "x.nip.io", Allow: allow}
+	p.Start(context.Background())
+	_ = p.Publish(context.Background(), Route{Label: "app", Port: port})
+	var seen net.IP
+	var seenXFF string
+	p.Handle("dev", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen, seenXFF = ClientIP(r), r.Header.Get("X-Forwarded-For")
+	}))
+
+	// La preview ne reçoit jamais le cookie de session, ni l'IP inventée par le client.
+	req := httptest.NewRequest("GET", "http://app.x.nip.io/", nil)
+	req.RemoteAddr = "10.77.0.3:4000"
+	req.Header.Set("Cookie", "a=1; "+SessionCookie+"=secret; b=2")
+	req.Header.Add("Cookie", SessionCookie+"=encore")
+	req.Header.Set("X-Forwarded-For", "10.77.0.2")
+	p.ServeHTTP(httptest.NewRecorder(), req)
+	if c := strings.Join(got.Values("Cookie"), "|"); strings.Contains(c, "secret") || strings.Contains(c, "encore") || c != "a=1; b=2" {
+		t.Errorf("cookie transmis à la preview : %q", c)
+	}
+	if xff := got.Get("X-Forwarded-For"); xff != "10.77.0.3" {
+		t.Errorf("X-Forwarded-For vers la preview : %q", xff)
+	}
+
+	// L'interface, servie dans le process, connaît l'IP de la connexion.
+	req = httptest.NewRequest("GET", "http://dev.x.nip.io/", nil)
+	req.RemoteAddr = "10.77.0.3:4000"
+	req.Header.Set("X-Forwarded-For", "10.77.0.2")
+	p.ServeHTTP(httptest.NewRecorder(), req)
+	if seen.String() != "10.77.0.3" || seenXFF != "" {
+		t.Errorf("interface : IP %v, X-Forwarded-For %q", seen, seenXFF)
+	}
+	if ClientIP(httptest.NewRequest("GET", "/", nil)) != nil {
+		t.Error("requête hors proxy : IP inventée")
+	}
+}
+
+func TestStripCookie(t *testing.T) {
+	h := http.Header{}
+	h.Set("Cookie", SessionCookie+"=x")
+	stripCookie(h, SessionCookie)
+	if _, ok := h["Cookie"]; ok {
+		t.Errorf("en-tête Cookie vide gardé : %v", h)
+	}
+	h.Set("Cookie", "preview_session_old=1;"+SessionCookie+" = y ;z=3")
+	stripCookie(h, SessionCookie)
+	if h.Get("Cookie") != "preview_session_old=1; z=3" {
+		t.Errorf("%q", h.Get("Cookie"))
+	}
+}

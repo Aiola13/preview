@@ -79,8 +79,16 @@ async function open(size, scheme, opts) {
     const req = route.request(), u = new URL(req.url()).pathname;
     calls.push(req.method() + " " + u);
     if (opts.down && u !== "/api/login") return route.fulfill({ status: 502, body: "Bad Gateway", contentType: "text/html" });
-    if (u === "/api/login") return route.fulfill({ json: { token: "jeton-fictif" } });
-    if (req.headers().authorization !== "Bearer jeton-fictif") return route.fulfill({ status: 401, json: { error: "connexion requise" } });
+    // opts.cookie : session par cookie (le navigateur l'envoie seul) ; sinon jeton en mémoire.
+    if (u === "/api/login") { if (opts.cookie) opts.cookie.on = true; return route.fulfill({ json: opts.cookie ? { session: true } : { token: "jeton-fictif" } }); }
+    const viaCookie = opts.cookie && opts.cookie.on;
+    if (!viaCookie && req.headers().authorization !== "Bearer jeton-fictif") return route.fulfill({ status: 401, json: { error: "connexion requise" } });
+    if (viaCookie && req.headers().authorization) problems.push(`${opts.name} : en-tête Authorization envoyé en mode cookie`);
+    if (u === "/api/session") return route.fulfill({ json: viaCookie ? { via: "cookie", id: "s1" } : { via: "token" } });
+    if (u === "/api/logout") { if (opts.cookie) opts.cookie.on = false; return route.fulfill({ json: { ok: true } }); }
+    if (u === "/api/sessions") return route.fulfill({ json: opts.sessions ? opts.sessions() : [] });
+    let sm = u.match(/^\/api\/sessions\/([^/]+)\/revoke$|^\/api\/sessions\/(revoke-others)$/);
+    if (sm) { await new Promise((r) => setTimeout(r, 300)); const r = opts.onRevoke ? opts.onRevoke(sm[1] || sm[2]) : 1; return route.fulfill({ json: sm[2] ? { closed: r } : { ok: true } }); }
     if (u === "/api/previews") {
       if (opts.delay) await new Promise((r) => setTimeout(r, 60000));
       if (opts.fail) return route.fulfill({ status: 500, json: { error: "database is locked" } });
@@ -108,7 +116,7 @@ async function open(size, scheme, opts) {
   });
   await page.route("**/dl/**", (r) => r.fulfill({ body: "binaire", headers: { "Content-Disposition": "attachment; filename=x" } }));
   await page.goto(UI + "/" + (opts.hash || ""));
-  if (!opts.noLogin) {
+  if (!opts.noLogin && !(opts.cookie && opts.cookie.on)) {
     await page.fill("#pw", "fictif");
     await page.click("button[type=submit]");
     await page.waitForTimeout(opts.delay ? 800 : 900);
@@ -149,7 +157,45 @@ const scenes = [
     share_example: "share:\n  image: docker.io/library/node:22\n  setup: npm ci\n  build: npx vite build\n  run: npx vite preview --host 0.0.0.0 --port $PORT --strictPort\n" } : p), hash: "#/p/" + live,
     act: async (page) => { await page.click("[data-k=share]"); await page.waitForTimeout(200); } }],
 ];
-for (const size of ["ordinateur", "mobile"]) for (const scheme of ["light", "dark"]) for (const [n, o] of scenes) await scene(n, size, scheme, o);
+const ago = (min) => new Date(Date.now() - min * 60000).toISOString();
+const inDays = (d) => new Date(Date.now() + d * 86400000).toISOString();
+const sessionsDemo = [
+  { id: "s1", ip: "10.77.0.2", agent: "Firefox · Linux", created_at: ago(9000), last_seen: ago(0), expires_at: inDays(24), current: true },
+  { id: "s2", ip: "10.77.0.3", agent: "Chrome · Android", created_at: ago(3000), last_seen: ago(45), expires_at: inDays(28) },
+  { id: "s3", ip: "10.77.0.3", agent: "Safari · iPhone", created_at: ago(40000), last_seen: ago(4000), expires_at: inDays(2) },
+];
+scenes.push(["19-sessions", { list, noLogin: true, cookie: { on: true }, hash: "#/sessions", sessions: () => sessionsDemo }]);
+for (const size of ["ordinateur", "mobile"]) for (const scheme of ["light", "dark"]) for (const [n, o] of scenes) await scene(n, size, scheme, { ...o, cookie: o.cookie ? { ...o.cookie } : undefined });
+
+// ---- connexion persistante ----
+for (const size of ["ordinateur", "mobile"]) {
+  const tag = (x) => `${x} (${size})`;
+  const cookie = { on: false };
+  let sess = sessionsDemo.map((x) => ({ ...x }));
+  const { ctx, page } = await open(size, "light", { list, name: "cookie", cookie, sessions: () => sess,
+    onRevoke: (id) => { const n = id === "revoke-others" ? sess.filter((x) => !x.current).length : 1; sess = sess.filter((x) => id === "revoke-others" ? x.current : x.id !== id); return n; } });
+  ok(cookie.on && await page.isVisible("main h1:has-text('Previews')"), tag("connexion par cookie"));
+  await page.reload();
+  await page.waitForTimeout(700);
+  ok(await page.isVisible("main h1:has-text('Previews')") && !(await page.isVisible("#pw")), tag("toujours connecté après rechargement"));
+  await page.click("[data-k=menu-top]");
+  await page.click("[role=menuitem]:has-text('Sessions ouvertes')");
+  await page.waitForTimeout(400);
+  ok((await page.$$("li.sess")).length === 3 && await page.isVisible("li.sess-current .badge:has-text('Cette session')"), tag("page des sessions"));
+  await page.click("[data-k=rv-s2]");
+  await page.waitForTimeout(700);
+  ok((await page.$$("li.sess")).length === 2, tag("déconnexion d'une session à distance"));
+  await page.click("[data-k=rv-others]");
+  await page.waitForTimeout(700);
+  ok((await page.$$("li.sess")).length === 1 && !(await page.isVisible("[data-k=rv-others]")), tag("déconnecter les autres"));
+  await page.click("[data-k=rv-s1]");
+  await page.waitForTimeout(400);
+  ok(!cookie.on && await page.isVisible("#pw"), tag("se déconnecter depuis la page des sessions"));
+  await page.reload();
+  await page.waitForTimeout(600);
+  ok(await page.isVisible("#pw"), tag("déconnecté après rechargement"));
+  await ctx.close();
+}
 
 // ---- parcours ----
 for (const size of ["ordinateur", "mobile"]) {

@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS shares (
   url_changed INTEGER NOT NULL DEFAULT 0,
   last_error  TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS sessions (
+  id         TEXT PRIMARY KEY,
+  hash       TEXT NOT NULL UNIQUE,
+  ip         TEXT NOT NULL,
+  agent      TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  last_seen  INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS images (
   name      TEXT PRIMARY KEY,
   last_used INTEGER NOT NULL
@@ -359,4 +368,89 @@ ON CONFLICT(label) DO UPDATE SET state=excluded.state, step=excluded.step, url=e
 func (s *Store) DeleteShare(label string) error {
 	_, err := s.db.Exec(`DELETE FROM shares WHERE label = ?`, label)
 	return err
+}
+
+// Session est une session de l'interface ouverte par cookie. Seul le hash
+// SHA-256 du cookie est gardé.
+type Session struct {
+	ID        string // identifiant public, pour la liste et la déconnexion à distance
+	Hash      string
+	IP        string // IP WireGuard de l'appareil : le cookie ne vaut que depuis elle
+	Agent     string
+	CreatedAt time.Time
+	LastSeen  time.Time
+	ExpiresAt time.Time
+}
+
+const sessionCols = `id, hash, ip, agent, created_at, last_seen, expires_at`
+
+func scanSession(row interface{ Scan(...any) error }) (*Session, error) {
+	var x Session
+	var c, l, e int64
+	err := row.Scan(&x.ID, &x.Hash, &x.IP, &x.Agent, &c, &l, &e)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	x.CreatedAt, x.LastSeen, x.ExpiresAt = time.Unix(c, 0), time.Unix(l, 0), time.Unix(e, 0)
+	return &x, nil
+}
+
+func (s *Store) SaveSession(x *Session) error {
+	_, err := s.db.Exec(`INSERT INTO sessions (`+sessionCols+`) VALUES (?,?,?,?,?,?,?)`,
+		x.ID, x.Hash, x.IP, x.Agent, x.CreatedAt.Unix(), x.LastSeen.Unix(), x.ExpiresAt.Unix())
+	return err
+}
+
+func (s *Store) SessionByHash(hash string) (*Session, error) {
+	return scanSession(s.db.QueryRow(`SELECT `+sessionCols+` FROM sessions WHERE hash = ?`, hash))
+}
+
+func (s *Store) Sessions() ([]*Session, error) {
+	rows, err := s.db.Query(`SELECT ` + sessionCols + ` FROM sessions ORDER BY last_seen DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Session
+	for rows.Next() {
+		x, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) TouchSession(id string, t time.Time) error {
+	_, err := s.db.Exec(`UPDATE sessions SET last_seen = ? WHERE id = ?`, t.Unix(), id)
+	return err
+}
+
+func (s *Store) DeleteSession(id string) error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE id = ?`, id)
+	return err
+}
+
+// DeleteExpiredSessions retire les sessions expirées et rend leurs identifiants.
+func (s *Store) DeleteExpiredSessions(now time.Time) ([]string, error) {
+	rows, err := s.db.Query(`SELECT id FROM sessions WHERE expires_at <= ?`, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	_, err = s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now.Unix())
+	return ids, err
 }

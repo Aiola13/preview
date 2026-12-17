@@ -1,13 +1,18 @@
 "use strict";
 // Interface preview, sans framework ni ressource externe.
 //
-// Sécurité : le jeton de session vit seulement dans S.token. Ni cookie ni
-// stockage du navigateur : une page de preview, servie sur le même site, ne
-// peut pas le lire. Recharger la page demande de se reconnecter. Seul le
-// thème choisi est gardé dans localStorage.
+// Sécurité : derrière le proxy WireGuard, la connexion tient par un cookie
+// HttpOnly de 30 jours, lié à l'IP de l'appareil, que le script ne voit pas
+// (S.token vaut alors COOKIE). Sur le listener local, un jeton gardé seulement
+// en mémoire, envoyé dans l'en-tête Authorization. Rien d'autre n'est stocké
+// dans le navigateur que le thème choisi.
 (function () {
+  const COOKIE = "cookie";
   const S = {
-    token: null,
+    token: null,       // COOKIE, un jeton, ou null si non connecté
+    booting: true,     // on cherche une session par cookie avant d'afficher la connexion
+    page: null,        // "sessions" pour la page des sessions
+    sessions: null,
     list: null,        // dernière liste reçue ; null tant que rien n'est chargé
     loadError: null,   // erreur du dernier chargement (le daemon a répondu)
     offline: false,    // le daemon ne répond plus du tout
@@ -90,6 +95,7 @@
     logout: "M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 16l-4-4 4-4M6 12h10",
     eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
     share: "M12 3v12M7.5 7.5 12 3l4.5 4.5M5 13v6a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-6",
+    devices: "M3 5h13v10H3zM1 19h17M19 9h4v11h-4zM20.5 17.5h1",
   };
   function icon(name, size) {
     const ns = "http://www.w3.org/2000/svg";
@@ -159,9 +165,10 @@
 
   // ---- appels au daemon ----
   class HttpError extends Error { constructor(msg, code) { super(msg); this.code = code; } }
+  // X-Preview-UI : une balise ou un formulaire d'une preview ne peut pas le poser.
+  const authHeaders = () => (S.token && S.token !== COOKIE ? { Authorization: "Bearer " + S.token, "X-Preview-UI": "1" } : { "X-Preview-UI": "1" });
   async function api(method, path, body) {
-    const headers = {};
-    if (S.token) headers.Authorization = "Bearer " + S.token;
+    const headers = authHeaders();
     if (body) headers["Content-Type"] = "application/json";
     let r;
     try {
@@ -190,7 +197,7 @@
     const known = blobs.get(key);
     if (typeof known === "string") { set(known); return img; }
     const job = known || fetch(enc(p) + "/checks/" + encodeURIComponent(p.last_check.id) + "/" + shot.page,
-      { headers: { Authorization: "Bearer " + S.token }, cache: "no-store" })
+      { headers: authHeaders(), cache: "no-store" })
       .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
       .then((b) => { const u = URL.createObjectURL(b); blobs.set(key, u); return u; });
     if (!known) { blobs.set(key, job); job.catch(() => blobs.delete(key)); }
@@ -495,6 +502,8 @@
     const m = location.hash.match(/^#\/p\/([a-z0-9-]+)$/);
     const id = m ? m[1] : null;
     if (id !== S.current) { stopLogs(); S.current = id; }
+    const page = location.hash === "#/sessions" ? "sessions" : null;
+    if (page !== S.page) { S.page = page; S.sessions = null; if (page && S.token) loadSessions(); }
     render(true);
   }
 
@@ -549,6 +558,7 @@
           { icon: "moon", label: "Thème sombre", run: () => { theme("dark"); toast("Thème sombre"); } },
           { icon: "auto", label: "Thème du système", run: () => { theme("auto"); toast("Thème du système"); } },
           "-",
+          { icon: "devices", label: "Sessions ouvertes", run: () => { location.hash = "#/sessions"; } },
           { icon: "logout", label: "Se déconnecter", run: () => logout("Déconnecté.") },
         ], "menu-top"));
     }
@@ -637,6 +647,39 @@
         el("div", { class: "acts" }, b, copyButton(msg + " (GET /api/previews)", "Copier l'erreur"))),
       ...(S.list && S.list.length ? [el("p", { class: "p-note", text: "Dernière liste connue :" }), ...sections(S.list)] : [])];
   }
+  // ---- sessions ouvertes ----
+  async function loadSessions() {
+    try { S.sessions = await api("GET", "/api/sessions"); render(); }
+    catch (e) { if (e.code !== 401) { S.sessions = { error: e.message }; render(); } }
+  }
+  function sessionsPage() {
+    const head = [el("a", { class: "back", href: "#", "data-k": "back" }, icon("back", 18), "Previews"),
+      el("div", { class: "page-head" }, el("h1", { text: "Sessions ouvertes", tabindex: "-1", "data-k": "title" }),
+        el("p", { text: "Chaque session ne vaut que depuis l'adresse WireGuard de l'appareil qui l'a ouverte, 30 jours au plus." }))];
+    const list = S.sessions;
+    if (!list) return [...head, el("p", { class: "muted", role: "status", text: "Chargement…" })];
+    if (list.error) return [...head, el("div", { class: "notice notice-bad", role: "alert" }, icon("alert", 22), el("p", { text: list.error }))];
+    const others = list.filter((x) => !x.current);
+    const note = S.token !== COOKIE ? el("p", { class: "p-note", text: "Cet onglet est connecté par jeton, sans session persistante : il n'apparaît pas ici." }) : null;
+    const rows = list.map((x) => {
+      const b = button(x.current ? "btn-quiet" : "", "logout", x.current ? "Se déconnecter" : "Déconnecter", () => x.current ? logout("Déconnecté.")
+        : busy(b, "Déconnexion…", async () => { await api("POST", "/api/sessions/" + encodeURIComponent(x.id) + "/revoke"); toast("Session déconnectée"); loadSessions(); }),
+      { "data-k": "rv-" + x.id, "aria-label": (x.current ? "Se déconnecter" : "Déconnecter " + x.agent + " (" + x.ip + ")") });
+      return el("li", { class: "sess" + (x.current ? " sess-current" : "") },
+        el("div", { class: "sess-body" },
+          el("div", { class: "sess-title" }, el("strong", { text: x.agent }), x.current ? el("span", { class: "badge", text: "Cette session" }) : null),
+          el("div", { class: "sess-meta" }, el("span", { text: x.ip }), el("span", { text: "active " + ago(x.last_seen) }),
+            el("span", { text: "expire le " + when(x.expires_at) }))),
+        b);
+    });
+    const all = others.length ? button("btn-stop", "logout", others.length > 1 ? "Déconnecter les " + others.length + " autres" : "Déconnecter l'autre session", () =>
+      busy(all, "Déconnexion…", async () => { const r = await api("POST", "/api/sessions/revoke-others"); toast(plural(r.closed, "session") + " déconnectée" + (r.closed > 1 ? "s" : "")); loadSessions(); }),
+    { "data-k": "rv-others" }) : null;
+    return [...head, note,
+      list.length ? el("ul", { class: "sessions" }, rows) : el("p", { class: "muted", text: "Aucune session persistante ouverte." }),
+      all ? el("div", { class: "acts" }, all) : null].filter(Boolean);
+  }
+
   function offline() {
     const b = button("btn-primary", "reload", "Réessayer maintenant", () => busy(b, "Connexion…", refresh), { "data-k": "retry" });
     return [el("div", { class: "offline", role: "alert" }, icon("off", 40),
@@ -659,7 +702,8 @@
         catch (x) { failed = x.code === 0 ? "Le daemon ne répond pas." : x.message; return null; }
       });
       if (!r) { err.hidden = false; err.textContent = failed || "Connexion impossible."; pw.select(); return; }
-      S.token = r.token;
+      S.token = r.token || COOKIE;
+      if (r.notice) toast(r.notice);
       S.list = null; S.loadError = null; S.offline = false; S.loginMessage = null;
       route();
       const h = $("main h1"); if (h) h.focus();
@@ -667,7 +711,7 @@
       schedule();
     } }, el("h1", { text: "Connexion" }), el("p", { text: "Interface de preview sur ce VPS." }),
       el("div", { class: "field" }, el("label", { for: "pw", text: "Mot de passe" }), pw), err, btn,
-      el("p", { class: "foot muted", text: "La session vit seulement dans cet onglet : recharger la page demande de se reconnecter." }));
+      el("p", { class: "foot muted", text: "Tu restes connecté 30 jours sur cet appareil, tant qu'il garde la même adresse WireGuard. Les sessions ouvertes se gèrent depuis le menu." }));
     setTimeout(() => pw.focus(), 0);
     return [form];
   }
@@ -695,7 +739,7 @@
     };
     const follow = async () => {
       try {
-        const r = await fetch(enc(p) + "/logs?follow=1", { headers: { Authorization: "Bearer " + S.token }, signal: L.ctrl.signal, cache: "no-store" });
+        const r = await fetch(enc(p) + "/logs?follow=1", { headers: authHeaders(), signal: L.ctrl.signal, cache: "no-store" });
         if (!r.ok) throw new Error(String(r.status));
         const reader = r.body.getReader(), dec = new TextDecoder();
         let buf = "";
@@ -918,14 +962,15 @@
   function render(force) {
     if (!force && ($(".menu:not([hidden])") || $("dialog[open]"))) return;
     const p = S.current && S.list ? S.list.find((x) => x.id === S.current) : null;
-    const view = !S.token ? "login" : S.offline ? "offline" : S.loadError && !S.current ? "failed" : !S.list ? "loading" : S.current ? "detail" : "home";
-    const key = JSON.stringify([view, S.current, view === "login" ? S.loginMessage : S.list, S.loadError, S.shares, S.sharePw.size,
+    const view = S.booting ? "boot" : !S.token ? "login" : S.page === "sessions" ? "sessions" : S.offline ? "offline" : S.loadError && !S.current ? "failed" : !S.list ? "loading" : S.current ? "detail" : "home";
+    const key = JSON.stringify([view, S.current, view === "login" ? S.loginMessage : view === "sessions" ? S.sessions : S.list, S.loadError, S.shares, S.sharePw.size,
       p && p.state === "failed" ? usefulError(p) : null, Math.floor(Date.now() / 30000)]);
     if (!force && key === S.key) return;
     S.key = key;
     const active = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.k : null;
     header();
-    const content = view === "login" ? login(S.loginMessage) : view === "offline" ? offline() : view === "failed" ? loadFailed()
+    const content = view === "boot" ? [el("p", { class: "muted", role: "status", text: "Connexion…" })]
+      : view === "login" ? login(S.loginMessage) : view === "sessions" ? sessionsPage() : view === "offline" ? offline() : view === "failed" ? loadFailed()
       : view === "loading" ? loading() : view === "detail" ? detail(p) : home();
     const logBox = S.log && S.log.view ? $(".log", S.log.view.node) : null;
     const top = logBox ? logBox.scrollTop : 0;
@@ -934,11 +979,12 @@
     if (logBox) logBox.scrollTop = top;
     if (active) { const n = $("[data-k='" + CSS.escape(active) + "']"); if (n && n !== document.activeElement) n.focus({ preventScroll: true }); }
     const todo = S.list ? S.list.filter((x) => group(x) === "todo").length : 0;
-    document.title = view === "detail" && p ? p.branch + " · preview" : todo ? "(" + todo + ") preview" : "preview";
+    document.title = view === "sessions" ? "Sessions · preview" : view === "detail" && p ? p.branch + " · preview" : todo ? "(" + todo + ") preview" : "preview";
   }
 
   async function refresh() {
     if (!S.token) return;
+    if (S.page === "sessions") loadSessions();
     try {
       const [list, shares] = await Promise.all([api("GET", "/api/previews"), api("GET", "/api/shares").catch((e) => { if (e.code === 401 || e.code === 0) throw e; return null; })]);
       S.list = list; S.loadError = null; S.offline = false;
@@ -962,8 +1008,8 @@
     S.timer = setTimeout(async () => { await refresh(); if (S.token) schedule(); }, S.offline ? 5000 : 3000);
   }
   function logout(message) {
-    if (S.token) { const t = S.token; fetch("/api/logout", { method: "POST", headers: { Authorization: "Bearer " + t } }).catch(() => {}); }
-    S.token = null; S.list = null; S.loadError = null; S.offline = false; S.shares = []; S.sharePw.clear();
+    if (S.token) fetch("/api/logout", { method: "POST", headers: authHeaders() }).catch(() => {});
+    S.token = null; S.sessions = null; S.list = null; S.loadError = null; S.offline = false; S.shares = []; S.sharePw.clear();
     stopLogs();
     clearTimeout(S.timer);
     for (const v of blobs.values()) if (typeof v === "string") URL.revokeObjectURL(v);
@@ -973,5 +1019,20 @@
     render(true);
   }
 
-  route();
+  // Au chargement : une session par cookie existe-t-elle déjà ?
+  async function boot() {
+    route();
+    try {
+      const r = await fetch("/api/session", { headers: authHeaders(), cache: "no-store" });
+      if (r.ok) S.token = COOKIE;
+      else if (r.status === 401) {
+        const d = await r.json().catch(() => null);
+        if (d && d.error && d.error !== "connexion requise") S.loginMessage = d.error[0].toUpperCase() + d.error.slice(1) + ".";
+      }
+    } catch (e) { /* le daemon ne répond pas : la connexion le dira */ }
+    S.booting = false;
+    route();
+    if (S.token) { refresh(); schedule(); }
+  }
+  boot();
 })();
