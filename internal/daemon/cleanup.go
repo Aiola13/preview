@@ -224,11 +224,23 @@ func (d *Daemon) unusedImages(ctx context.Context, list []*store.Preview, pol cl
 	}
 	wanted := map[string]bool{}
 	for _, p := range list {
-		if p.Type != config.TypeArtifact {
+		cfg, err := config.Load(p.Path)
+		if err != nil {
 			continue
 		}
-		if cfg, err := config.Load(p.Path); err == nil {
+		if p.Type == config.TypeArtifact {
 			wanted[cfg.Image] = true
+		}
+		if cfg.Share != nil {
+			wanted[cfg.Share.Image] = true // image de preview share
+		}
+	}
+	// Partages en cours : leur image vient du commit figé, qui peut différer du worktree.
+	if shares, err := d.store.Shares(); err == nil && d.sh != nil {
+		for _, sh := range shares {
+			if cfg, err := d.shareApp(sh.Label).Config(); err == nil {
+				wanted[cfg.Share.Image] = true
+			}
 		}
 	}
 	used, _ := d.store.ImagesUsed()

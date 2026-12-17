@@ -290,6 +290,9 @@ func (d *Daemon) openShare(sh *store.Share, build bool) {
 		if ver != nil {
 			sh.Commit, sh.Dirty = ver.Short, ver.Dirty
 		}
+		if cfg != nil {
+			_ = d.store.UseImage(cfg.Share.Image, time.Now())
+		}
 		switch {
 		case buildErr != nil:
 			fail(buildErr)
