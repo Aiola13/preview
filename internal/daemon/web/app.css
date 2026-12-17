@@ -327,3 +327,7 @@ fieldset.field legend { font-weight: 600; font-size: .9375rem; padding: 0; margi
 .dialog-share .field p { margin: 0; }
 .qr-share, .qr-inline.qr-share { display: grid; grid-template-columns: 128px 1fr; }
 .qr-share svg { width: 128px; height: 128px; background: #fff; padding: 6px; }
+.snippet { background: var(--sunk); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 6px 0 10px;
+  font-size: .8125rem; line-height: 1.5; overflow-x: auto; white-space: pre; max-height: 40vh; }
+.share-how p { margin: 0 0 10px; }
+.share-how .btn-row { margin-bottom: 10px; }

@@ -117,6 +117,11 @@ type Preview struct {
 	Builds       []*Build  `json:"builds,omitempty"`
 
 	LastCheck *CheckSummary `json:"last_check,omitempty"` // interface : dernière vérification
+
+	// Interface : le projet peut-il être partagé (preview share) ?
+	ShareReady   string `json:"share_ready,omitempty"` // ok, missing, uncommitted, invalid
+	ShareHint    string `json:"share_hint,omitempty"`
+	ShareExample string `json:"share_example,omitempty"`
 }
 
 // CheckSummary résume la dernière vérification d'une preview pour l'interface.

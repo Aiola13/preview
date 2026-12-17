@@ -310,9 +310,22 @@
   function upsertShare(sh) {
     S.shares = S.shares.filter((x) => x.id !== sh.id).concat([sh]);
   }
+  // Projet pas encore partageable : on dit quoi ajouter, au lieu d'un formulaire voué au refus.
+  function shareHowTo(p) {
+    const body = el("div", { class: "share-how" },
+      el("p", { text: p.share_hint || "Ce projet ne peut pas encore être partagé." }),
+      p.share_example ? [
+        el("p", { class: "small muted" }, "À ajouter à la fin de ", el("code", { text: p.path + "/preview.yml" }), " :"),
+        el("pre", { class: "snippet", tabindex: "0", "aria-label": "Section share à ajouter" }, el("code", { text: p.share_example })),
+        el("div", { class: "btn-row" }, copyButton(p.share_example, "Copier la section", "btn")),
+        el("p", { class: "small muted", text: "Puis commite preview.yml : le partage compile le dernier commit, jamais le worktree en cours." }),
+      ] : null);
+    dialog("Partager " + p.branch, body, [{ label: "Fermer", cls: "btn btn-primary" }], "dialog-share");
+  }
   function shareDialog(p) {
     if ($("dialog[open]")) return;
     closeMenus();
+    if (p.share_ready && p.share_ready !== "ok") return shareHowTo(p);
     const durs = [["1h", "1 heure"], ["4h", "4 heures"], ["24h", "24 heures"], ["72h", "3 jours"], ["168h", "7 jours"]];
     const radios = el("div", { class: "seg" }, durs.map(([v, t]) => el("label", { class: "seg-item" },
       el("input", { type: "radio", name: "sh-for", value: v, checked: v === "24h" }), el("span", { text: t }))));

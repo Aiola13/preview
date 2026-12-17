@@ -504,6 +504,8 @@ func (d *Daemon) view(ctx context.Context, p *store.Preview) *api.Preview {
 		return v
 	}
 	v.LastCheck = d.lastCheck(p)
+	r := shareReady(p.Path)
+	v.ShareReady, v.ShareHint, v.ShareExample = r.State, r.Hint, r.Example
 	st, err := d.run.State(ctx, runUnit(p))
 	if err != nil {
 		return v

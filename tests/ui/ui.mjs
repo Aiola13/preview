@@ -145,6 +145,9 @@ const scenes = [
   ["15-partage-preparation", { list, hash: "#/p/" + list[3].id, shares: () => [sharePreparing] }],
   ["16-partage-echec", { list, hash: "#/p/" + live, shares: () => [shareFailed] }],
   ["17-partage-dialogue", { list, hash: "#/p/" + live, act: async (page) => { await page.click("[data-k=share]"); await page.waitForTimeout(200); } }],
+  ["18-partage-a-configurer", { list: list.map((p, i) => i === 0 ? { ...p, share_ready: "missing", share_hint: "Ce projet n'a pas encore de version à partager. Un partage ne montre jamais le serveur de dev : il compile le dernier commit avec la section share de preview.yml. Ajoute-la, adapte-la si besoin, commite, puis reviens.",
+    share_example: "share:\n  image: docker.io/library/node:22\n  setup: npm ci\n  build: npx vite build\n  run: npx vite preview --host 0.0.0.0 --port $PORT --strictPort\n" } : p), hash: "#/p/" + live,
+    act: async (page) => { await page.click("[data-k=share]"); await page.waitForTimeout(200); } }],
 ];
 for (const size of ["ordinateur", "mobile"]) for (const scheme of ["light", "dark"]) for (const [n, o] of scenes) await scene(n, size, scheme, o);
 
@@ -241,6 +244,19 @@ for (const size of ["ordinateur", "mobile"]) {
 }
 
 // ---- partage ----
+for (const size of ["ordinateur", "mobile"]) {
+  const tag = (s) => `${s} (${size})`;
+  let posted = 0;
+  const missing = list.map((p, i) => i === 0 ? { ...p, share_ready: "missing", share_hint: "Ajoute la section share.", share_example: "share:\n  image: docker.io/library/node:22\n  run: npx vite preview --host 0.0.0.0 --port $PORT\n" } : p);
+  const { ctx, page } = await open(size, "light", { list: missing, name: "partage-manquant", hash: "#/p/" + live, onShare: () => { posted++; return null; } });
+  await page.click("[data-k=share]");
+  ok(await page.isVisible("dialog .snippet") && (await page.textContent("dialog .snippet")).includes("vite preview"), tag("section share à copier"));
+  ok(!(await page.isVisible("#sh-pw")), tag("pas de formulaire quand le projet n'est pas partageable"));
+  await page.click("dialog button:has-text('Copier la section')");
+  await page.waitForTimeout(150);
+  ok(await page.isVisible("dialog button:has-text('Copié')") && posted === 0, tag("copie de la section, aucun appel de partage"));
+  await ctx.close();
+}
 for (const size of ["ordinateur", "mobile"]) {
   const tag = (s) => `${s} (${size})`;
   let shares = [], posted = null, stopAll = 0, fail = null;

@@ -3,6 +3,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"preview/internal/config"
 	"strings"
 	"testing"
 	"time"
@@ -41,5 +42,24 @@ func TestReadVisits(t *testing.T) {
 	}
 	if v, p, r := readVisits(filepath.Join(t.TempDir(), "absent"), 5); v != nil || p != 0 || r != 0 {
 		t.Fatal("journal absent")
+	}
+}
+
+func TestShareExample(t *testing.T) {
+	for run, want := range map[string]string{
+		"npx vite --host 127.0.0.1 --port $PORT --strictPort": "npx vite preview --host 0.0.0.0 --port $PORT",
+		"next dev -p $PORT":                             "npx next start -H 0.0.0.0 -p $PORT",
+		"python3 -m http.server --bind 127.0.0.1 $PORT": "python3 -m http.server --bind 0.0.0.0 $PORT",
+		"./serveur": "à adapter",
+	} {
+		ex := shareExample(&config.Config{Name: "x", Type: "web", Run: run, Setup: "npm install"})
+		if !strings.Contains(ex, want) {
+			t.Errorf("%s :\n%s", run, ex)
+		}
+		// L'exemple, collé tel quel, doit être accepté par preview.yml.
+		yml := "name: x\ntype: web\nrun: " + run + "\n" + ex
+		if _, err := config.Parse([]byte(yml)); err != nil {
+			t.Errorf("%s : exemple refusé : %v\n%s", run, err, ex)
+		}
 	}
 }

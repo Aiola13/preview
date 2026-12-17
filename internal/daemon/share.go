@@ -111,7 +111,7 @@ func (d *Daemon) share(ctx context.Context, req api.Request) api.Response {
 		return errResp(err)
 	}
 	if cfg.Share == nil {
-		return errResp(errors.New("pas de section share dans preview.yml : un partage ne montre jamais le serveur de dev. Ajoute la commande de production (exemple dans SPEC.md, section « Le fichier preview.yml »), commite, puis relance"))
+		return errResp(fmt.Errorf("pas de section share dans preview.yml : un partage ne montre jamais le serveur de dev, il compile le dernier commit. Ajoute par exemple, puis commite :\n\n%s", shareExample(cfg)))
 	}
 	dur := shareDefault
 	if req.For != "" {
