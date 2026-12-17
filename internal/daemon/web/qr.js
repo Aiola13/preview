@@ -1,12 +1,16 @@
 "use strict";
-// Encodeur QR minimal, sans dépendance : mode octet, correction M, versions 1 à 10
-// (jusqu'à 213 octets, assez pour une adresse de preview). Rendu en SVG.
+// Encodeur QR minimal, sans dépendance : mode octet, correction M, versions 1 à 15
+// (jusqu'à 412 octets : une adresse de preview, un fichier WireGuard). Rendu en SVG.
+// tests/ui/qr.mjs compare chaque version à qrencode.
 (function () {
   // [codewords de correction par bloc, [nombre de blocs, octets de données par bloc], ...]
   const M = [null,
     [10, [1, 16]], [16, [1, 28]], [26, [1, 44]], [18, [2, 32]], [24, [2, 43]],
-    [16, [4, 27]], [18, [4, 31]], [22, [2, 38], [2, 39]], [22, [3, 36], [2, 37]], [26, [4, 43], [1, 44]]];
-  const ALIGN = [null, [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50]];
+    [16, [4, 27]], [18, [4, 31]], [22, [2, 38], [2, 39]], [22, [3, 36], [2, 37]], [26, [4, 43], [1, 44]],
+    [30, [1, 50], [4, 51]], [22, [6, 36], [2, 37]], [22, [8, 37], [1, 38]], [24, [4, 40], [5, 41]], [24, [5, 41], [5, 42]]];
+  const ALIGN = [null, [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50],
+    [6, 30, 54], [6, 32, 58], [6, 34, 62], [6, 26, 46, 66], [6, 26, 48, 70]];
+  const MAXV = M.length - 1;
 
   const mul = (x, y) => { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11d); z ^= ((y >>> i) & 1) * x; } return z; };
   function divisor(deg) {
@@ -27,8 +31,8 @@
   function encode(text, forceMask) {
     const bytes = Array.from(new TextEncoder().encode(text));
     let v = 1;
-    while (v <= 10 && 4 + (v < 10 ? 8 : 16) + bytes.length * 8 > dataCap(v) * 8) v++;
-    if (v > 10) throw new Error("texte trop long pour le QR code");
+    while (v <= MAXV && 4 + (v < 10 ? 8 : 16) + bytes.length * 8 > dataCap(v) * 8) v++;
+    if (v > MAXV) throw new Error("texte trop long pour le QR code");
     const cap = dataCap(v);
     const bits = [];
     const push = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
@@ -116,7 +120,9 @@
     return { size, modules: mod, version: v, mask: best };
   }
 
-  function svg(text) {
+  // label : nom lu par un lecteur d'écran ; par défaut le texte lui-même
+  // (jamais pour un secret, comme un fichier WireGuard).
+  function svg(text, label) {
     const { size, modules } = encode(text);
     const q = 4, n = size + 2 * q;
     let d = "";
@@ -126,7 +132,7 @@
     s.setAttribute("viewBox", `0 0 ${n} ${n}`);
     s.setAttribute("shape-rendering", "crispEdges");
     s.setAttribute("role", "img");
-    s.setAttribute("aria-label", "QR code de " + text);
+    s.setAttribute("aria-label", label || "QR code de " + text);
     const bg = document.createElementNS(ns, "rect");
     bg.setAttribute("width", n); bg.setAttribute("height", n); bg.setAttribute("fill", "#fff");
     const p = document.createElementNS(ns, "path");

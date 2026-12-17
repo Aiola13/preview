@@ -340,3 +340,29 @@ fieldset.field legend { font-weight: 600; font-size: .9375rem; padding: 0; margi
 .sess-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .sess-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font-size: .875rem; margin-top: 2px; }
 @media (max-width: 560px) { .sess { flex-direction: column; align-items: stretch; } .sess .btn { justify-content: center; } }
+
+/* ---- accès WireGuard ---- */
+.notice-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); background: var(--warn-soft); }
+.notice-warn > .icon, .notice-warn h2 { color: var(--warn); }
+.fw-ok { display: flex; gap: 8px; align-items: flex-start; color: var(--muted); font-size: .9375rem; margin: 0 0 16px; }
+.fw-ok .icon { color: var(--ok); flex: none; margin-top: 1px; }
+.acc-acts { margin: 16px 0; }
+.badge-guest { color: var(--warn); background: var(--warn-soft); }
+.acc .status { font-size: .8125rem; }
+.dialog-access { width: min(520px, calc(100vw - 24px)); }
+.dialog-access fieldset { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
+.dialog-access legend { font-weight: 600; font-size: .9375rem; padding: 0; margin-bottom: 6px; }
+.dialog-access input[type=text], .dialog-access input[type=password] { width: 100%; box-sizing: border-box; }
+.dialog-conf { width: min(620px, calc(100vw - 24px)); }
+.conf-warn { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: 8px; background: var(--warn-soft); color: var(--text); }
+.conf-warn .icon { color: var(--warn); flex: none; margin-top: 2px; }
+.conf-body { display: grid; grid-template-columns: 240px 1fr; gap: 16px; align-items: center; margin-top: 8px; }
+.conf-qr svg { width: 240px; height: 240px; display: block; background: #fff; border-radius: 6px; }
+.conf-how p { margin: 0 0 8px; }
+@media (max-width: 560px) {
+  .conf-body { grid-template-columns: 1fr; }
+  .conf-qr svg { width: min(280px, 78vw); height: auto; margin: 0 auto; }
+}
+/* Le menu ⋯ d'un accès reste en haut à droite, même sur téléphone. */
+.sess.acc { align-items: flex-start; }
+@media (max-width: 560px) { .sess.acc { flex-direction: row; padding-right: 8px; } .sess.acc .menu-wrap { margin-top: -6px; } }

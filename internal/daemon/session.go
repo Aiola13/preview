@@ -71,6 +71,11 @@ func (u *ui) openSession(w http.ResponseWriter, r *http.Request) error {
 	now := time.Now()
 	s := &store.Session{ID: randomHex(9), Hash: hashCookie(val), IP: publish.ClientIP(r).String(),
 		Agent: describeAgent(r.UserAgent()), CreatedAt: now, LastSeen: now, ExpiresAt: now.Add(sessionTTL)}
+	if u.d.acc != nil {
+		if p, found, fresh := u.d.acc.byIP(s.IP); found && fresh {
+			s.Access = p.ID
+		}
+	}
 	if err := u.d.store.SaveSession(s); err != nil {
 		return err
 	}
@@ -136,6 +141,11 @@ func (u *ui) cookieSession(w http.ResponseWriter, r *http.Request) (*store.Sessi
 		u.closeSession(s.ID, "présentée depuis "+ip+" au lieu de "+s.IP)
 		clearCookie(w)
 		return nil, errors.New("session fermée : elle a été utilisée depuis un autre appareil")
+	}
+	if ok, why := u.sessionAccess(s); !ok {
+		u.closeSession(s.ID, why)
+		clearCookie(w)
+		return nil, errors.New("session fermée : " + why)
 	}
 	if now.Sub(s.LastSeen) > touchEvery {
 		s.LastSeen = now

@@ -94,6 +94,13 @@ async function open(size, scheme, opts) {
       if (opts.fail) return route.fulfill({ status: 500, json: { error: "database is locked" } });
       return route.fulfill({ json: opts.list });
     }
+    if (u === "/api/access" && req.method() === "GET") return route.fulfill({ json: opts.access ? opts.access.get() : { available: false, error: "service d'accès injoignable : lance `sudo deploy/install.sh access` sur le VPS" } });
+    if (u.startsWith("/api/access")) {
+      await new Promise((r) => setTimeout(r, 300));
+      const r = opts.access.post(u, req.postDataJSON());
+      if (r.error) return route.fulfill({ status: r.status || 403, json: { error: r.error } });
+      return route.fulfill({ json: r });
+    }
     if (u === "/api/shares") return route.fulfill({ json: opts.shares ? opts.shares() : [] });
     if (u === "/api/shares/stop-all") { await new Promise((r) => setTimeout(r, 300)); if (opts.onShare) opts.onShare("stop-all"); return route.fulfill({ json: { ok: true, removed: ["a", "b"] } }); }
     let m = u.match(/^\/api\/previews\/([^/]+)\/(share|unshare)$/);
@@ -164,6 +171,26 @@ const sessionsDemo = [
   { id: "s2", ip: "10.77.0.3", agent: "Chrome · Android", created_at: ago(3000), last_seen: ago(45), expires_at: inDays(28) },
   { id: "s3", ip: "10.77.0.3", agent: "Safari · iPhone", created_at: ago(40000), last_seen: ago(4000), expires_at: inDays(2) },
 ];
+const accessPeers = () => [
+  { id: "a1", name: "pc", role: "admin", ip: "10.77.0.2", status: "actif", created: ago(90000), last_handshake: ago(1), key: "Ztyc5lDx", current: true },
+  { id: "a2", name: "telephone", role: "admin", ip: "10.77.0.3", status: "actif", created: ago(90000), last_handshake: ago(180), key: "C8rEvEBw" },
+  { id: "a3", name: "marie-tel", role: "invite", ip: "10.77.0.128", status: "actif", created: ago(600), expires: inDays(6), last_handshake: ago(12), key: "q2Hn8sLp" },
+  { id: "a4", name: "client-demo", role: "invite", ip: "10.77.0.129", status: "désactivé", created: ago(9000), expires: inDays(20), key: "u7Tq1Rmz" },
+  { id: "a5", name: "ancienne-tablette", role: "admin", ip: "10.77.0.4", status: "expiré", created: ago(90000), expires: ago(3000), last_handshake: ago(4000), key: "Kp0dW3xe" },
+];
+const lab = (p) => p.label || p.id;
+const accessState = (fw, peers) => ({ get: () => ({ available: true, client_ip: "10.77.0.2", firewall: fw, peers: peers || accessPeers() }), post: () => ({ error: "non prévu" }) });
+const fakeConf = "[Interface]\nPrivateKey = " + "A".repeat(43) + "=\nAddress = 10.77.0.130/32\n\n[Peer]\nPublicKey = " + "B".repeat(43) + "=\nPresharedKey = " + "C".repeat(43) + "=\nEndpoint = vps.example.org:51820\nAllowedIPs = 10.77.0.1/32\nPersistentKeepalive = 25\n";
+scenes.push(
+  ["20-acces", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: accessState({ state: "actif" }) }],
+  ["21-acces-pare-feu-inactif", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: accessState({ state: "inactif" }, accessPeers().slice(0, 2)) }],
+  ["22-acces-pare-feu-essai", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: accessState({ state: "en attente", rollback_at: new Date(Date.now() + 150000).toISOString() }, accessPeers().slice(0, 2)) }],
+  ["23-acces-nouveau", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: accessState({ state: "actif" }),
+    act: async (page) => { await page.click("[data-k=ac-new]"); await page.fill("#ac-name", "marie-tel"); await page.click("label.seg-item:has-text('Invité')"); await page.waitForTimeout(150); } }],
+  ["24-acces-fichier", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: { ...accessState({ state: "actif" }), post: () => ({ peer: { id: "a9", name: "marie-tel", role: "invite", ip: "10.77.0.130", status: "actif", expires: inDays(7) }, conf: fakeConf }) },
+    act: async (page) => { await page.click("[data-k=ac-new]"); await page.fill("#ac-name", "marie-tel"); await page.fill("#ac-pw", "x"); await page.click("dialog.dialog-access button[type=submit]"); await page.waitForTimeout(700); } }],
+  ["25-acces-indisponible", { list, noLogin: true, cookie: { on: true }, hash: "#/acces" }],
+);
 scenes.push(["19-sessions", { list, noLogin: true, cookie: { on: true }, hash: "#/sessions", sessions: () => sessionsDemo }]);
 for (const size of ["ordinateur", "mobile"]) for (const scheme of ["light", "dark"]) for (const [n, o] of scenes) await scene(n, size, scheme, { ...o, cookie: o.cookie ? { ...o.cookie } : undefined });
 
@@ -194,6 +221,83 @@ for (const size of ["ordinateur", "mobile"]) {
   await page.reload();
   await page.waitForTimeout(600);
   ok(await page.isVisible("#pw"), tag("déconnecté après rechargement"));
+  await ctx.close();
+}
+
+// ---- accès WireGuard ----
+for (const size of ["ordinateur", "mobile"]) {
+  const tag = (x) => `${x} (${size})`;
+  let peers = accessPeers(), posts = [];
+  const fw = { state: "actif" };
+  const access = {
+    get: () => ({ available: true, client_ip: "10.77.0.2", firewall: fw, peers }),
+    post: (u, body) => {
+      posts.push([u, body]);
+      if (body.password !== "le-bon") return { status: 403, error: "mot de passe incorrect" };
+      if (u === "/api/access") {
+        const peer = { id: "a9", name: body.name, role: body.role, ip: "10.77.0.130", status: "actif", expires: inDays(body.expires_days), created: ago(0), key: "Zz" };
+        peers = [...peers, peer];
+        return { peer, conf: fakeConf, peers, firewall: fw };
+      }
+      const m = u.match(/^\/api\/access\/([^/]+)\/(revoke|disable|rename|enable)$/);
+      if (m && m[2] === "revoke") { peers = peers.filter((p) => p.id !== m[1]); return { peers, firewall: fw }; }
+      return { error: "non prévu", status: 400 };
+    },
+  };
+  const { ctx, page, calls } = await open(size, "light", { list, name: "acces", noLogin: true, cookie: { on: true }, access });
+  await page.click("[data-k=menu-top]");
+  await page.click("[role=menuitem]:has-text('Accès WireGuard')");
+  await page.waitForTimeout(400);
+  ok((await page.$$("li.acc")).length === 5 && await page.isVisible("li.acc .badge:has-text('Cet appareil')"), tag("page des accès"));
+  // L'appareil courant ne propose ni désactivation ni révocation.
+  await page.click("[data-k=ac-menu-a1]");
+  const mine = await page.textContent("[data-k=ac-menu-a1] + .menu");
+  ok(!mine.includes("Révoquer") && !mine.includes("Désactiver"), tag("pas de révocation de cet appareil : " + mine));
+  await page.keyboard.press("Escape");
+
+  // Création : nom invalide refusé, puis mauvais mot de passe, le dialogue reste ouvert.
+  await page.click("[data-k=ac-new]");
+  await page.fill("#ac-name", "Marie tel");
+  await page.fill("#ac-pw", "le-bon");
+  await page.click("dialog.dialog-access button[type=submit]");
+  ok((await page.textContent("#ac-err")).includes("Nom invalide") && posts.length === 0, tag("nom invalide refusé avant tout appel"));
+  await page.fill("#ac-name", "marie-pc");
+  await page.click("label.seg-item:has-text('Invité')");
+  ok(await page.isChecked("input[name=ac-exp][value='7']"), tag("invité : 7 jours par défaut"));
+  await page.fill("#ac-pw", "faux");
+  await page.click("dialog.dialog-access button[type=submit]");
+  await page.waitForTimeout(600);
+  ok(await page.isVisible("dialog.dialog-access") && (await page.textContent("#ac-err")).includes("Mot de passe incorrect"), tag("mauvais mot de passe affiché dans le dialogue"));
+  ok(await page.isVisible("main h1:has-text('Accès')") && !(await page.isVisible("#pw")), tag("toujours connecté après un mauvais mot de passe"));
+  await page.fill("#ac-pw", "le-bon");
+  await page.click("dialog.dialog-access button[type=submit]");
+  await page.waitForTimeout(700);
+  const [cu, cb] = posts[posts.length - 1];
+  ok(cu === "/api/access" && cb.name === "marie-pc" && cb.role === "invite" && cb.expires_days === 7 && !("previews" in cb),
+    tag("création envoyée : " + JSON.stringify({ ...cb, password: "…" })));
+  ok(!calls.some((c) => c.includes("le-bon")), tag("mot de passe jamais dans une URL"));
+  ok(await page.isVisible("dialog.dialog-conf .conf-qr svg") && await page.isVisible("dialog.dialog-conf a[download='marie-pc.conf']"), tag("fichier : QR code et téléchargement"));
+  const label = await page.getAttribute("dialog.dialog-conf .conf-qr svg", "aria-label");
+  ok(!label.includes("PrivateKey") && !(await page.textContent("dialog.dialog-conf")).includes("PrivateKey"), tag("la clé n'apparaît pas en texte"));
+  const [dl] = await Promise.all([page.waitForEvent("download"), page.click("dialog.dialog-conf a[download]")]);
+  const file = await (async () => { const st = await dl.createReadStream(); const parts = []; for await (const c of st) parts.push(c); return Buffer.concat(parts).toString(); })();
+  ok(dl.suggestedFilename() === "marie-pc.conf" && file === fakeConf, tag("le fichier téléchargé est le .conf"));
+  if (size === "mobile") await page.screenshot({ path: `${out}/p-acces-fichier-${size}.png` });
+  await page.keyboard.press("Escape");
+  ok(await page.isVisible("dialog.dialog-conf"), tag("Échap ne ferme pas le fichier par accident"));
+  await page.click("dialog.dialog-conf button:has-text('fermer')");
+  await page.waitForTimeout(200);
+  ok(!(await page.isVisible("dialog")) && !(await page.content()).includes("A".repeat(43)), tag("fichier oublié après fermeture"));
+  ok((await page.$$("li.acc")).length === 6, tag("nouvel accès listé"));
+
+  // Révoquer un invité.
+  await page.click("[data-k=ac-menu-a3]");
+  await page.click("[data-k=ac-menu-a3] + .menu [role=menuitem]:has-text('Révoquer')");
+  ok((await page.textContent("dialog.dialog-access")).includes("coupé tout de suite"), tag("révocation expliquée"));
+  await page.fill("#ac-pw", "le-bon");
+  await page.click("dialog.dialog-access button[type=submit]");
+  await page.waitForTimeout(700);
+  ok((await page.$$("li.acc")).length === 5 && !(await page.textContent("main")).includes("marie-tel"), tag("invité révoqué retiré de la liste"));
   await ctx.close();
 }
 

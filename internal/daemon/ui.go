@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"preview/internal/access"
 	"preview/internal/api"
 	"preview/internal/config"
 	"preview/internal/daemonconf"
@@ -109,6 +110,9 @@ func (d *Daemon) startUI(ctx context.Context) error {
 		}
 	}()
 	go u.sweep(ctx)
+	if d.acc != nil {
+		go d.accessLoop(ctx, u)
+	}
 	log.Printf("interface web : 127.0.0.1:%d, publiée sur %s", d.uiPort, pubURL)
 	return nil
 }
@@ -126,6 +130,10 @@ func (u *ui) routes() http.Handler {
 	mux.HandleFunc("GET /api/sessions", u.auth(u.listSessions))
 	mux.HandleFunc("POST /api/sessions/{sid}/revoke", u.auth(u.revokeSession))
 	mux.HandleFunc("POST /api/sessions/revoke-others", u.auth(u.revokeOthers))
+	mux.HandleFunc("GET /api/access", u.auth(u.accessList))
+	mux.HandleFunc("POST /api/access", u.auth(u.accessCreate))
+	mux.HandleFunc("POST /api/access/{id}/{action}", u.auth(u.accessAction))
+	mux.HandleFunc("POST /api/access/firewall/{action}", u.auth(u.accessFirewall))
 	mux.HandleFunc("GET /api/previews", u.auth(u.list))
 	mux.HandleFunc("GET /api/previews/{id}", u.auth(u.get))
 	mux.HandleFunc("POST /api/previews/{id}/reload", u.auth(u.reload))
@@ -155,6 +163,12 @@ func (u *ui) guard(h http.Handler) http.Handler {
 		hd.Set("Referrer-Policy", "no-referrer")
 		hd.Set("Cache-Control", "no-store")
 		hd.Set("Cross-Origin-Resource-Policy", "same-origin")
+		// Un invité ne joint pas l'interface : le proxy le refuse déjà, ceci
+		// en double. Seule l'IP de la connexion compte.
+		if access.RoleOfIP(publish.ClientIP(r)) == access.RoleGuest {
+			http.Error(w, "interface réservée aux administrateurs", http.StatusForbidden)
+			return
+		}
 		if !u.hosts[strings.ToLower(r.Host)] {
 			http.Error(w, "hôte refusé", http.StatusMisdirectedRequest)
 			return

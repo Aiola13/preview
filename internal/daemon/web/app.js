@@ -11,8 +11,9 @@
   const S = {
     token: null,       // COOKIE, un jeton, ou null si non connecté
     booting: true,     // on cherche une session par cookie avant d'afficher la connexion
-    page: null,        // "sessions" pour la page des sessions
+    page: null,        // "sessions" ou "access"
     sessions: null,
+    access: null,      // réponse de GET /api/access
     list: null,        // dernière liste reçue ; null tant que rien n'est chargé
     loadError: null,   // erreur du dernier chargement (le daemon a répondu)
     offline: false,    // le daemon ne répond plus du tout
@@ -96,6 +97,9 @@
     eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
     share: "M12 3v12M7.5 7.5 12 3l4.5 4.5M5 13v6a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-6",
     devices: "M3 5h13v10H3zM1 19h17M19 9h4v11h-4zM20.5 17.5h1",
+    key: "M14.5 9.5a4.5 4.5 0 1 1-1.3-3.2 4.5 4.5 0 0 1 1.3 3.2ZM13.2 12.7 21 20.5M17.5 17l2-2M15.5 15l1.5-1.5",
+    plus: "M12 5v14M5 12h14",
+    shield: "M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z",
   };
   function icon(name, size) {
     const ns = "http://www.w3.org/2000/svg";
@@ -502,8 +506,12 @@
     const m = location.hash.match(/^#\/p\/([a-z0-9-]+)$/);
     const id = m ? m[1] : null;
     if (id !== S.current) { stopLogs(); S.current = id; }
-    const page = location.hash === "#/sessions" ? "sessions" : null;
-    if (page !== S.page) { S.page = page; S.sessions = null; if (page && S.token) loadSessions(); }
+    const page = location.hash === "#/sessions" ? "sessions" : location.hash === "#/acces" ? "access" : null;
+    if (page !== S.page) {
+      S.page = page; S.sessions = null; S.access = null;
+      if (page === "sessions" && S.token) loadSessions();
+      if (page === "access" && S.token) loadAccess();
+    }
     render(true);
   }
 
@@ -559,6 +567,7 @@
           { icon: "auto", label: "Thème du système", run: () => { theme("auto"); toast("Thème du système"); } },
           "-",
           { icon: "devices", label: "Sessions ouvertes", run: () => { location.hash = "#/sessions"; } },
+          { icon: "key", label: "Accès WireGuard", run: () => { location.hash = "#/acces"; } },
           { icon: "logout", label: "Se déconnecter", run: () => logout("Déconnecté.") },
         ], "menu-top"));
     }
@@ -678,6 +687,182 @@
     return [...head, note,
       list.length ? el("ul", { class: "sessions" }, rows) : el("p", { class: "muted", text: "Aucune session persistante ouverte." }),
       all ? el("div", { class: "acts" }, all) : null].filter(Boolean);
+  }
+
+  // ---- accès WireGuard ----
+  // Chaque changement passe par le service root preview-access, qui vérifie
+  // lui-même le mot de passe : il est demandé à chaque fois, jamais gardé.
+  // Le fichier d'un nouvel accès (clé privée comprise) ne vit que dans sa
+  // boîte de dialogue : ni stockage, ni journal, et il ne s'affiche qu'une fois.
+  async function loadAccess() {
+    try { S.access = await api("GET", "/api/access"); render(); }
+    catch (e) { if (e.code !== 401) { S.access = { available: false, error: e.message }; render(); } }
+  }
+  const roleText = (r) => r === "admin" ? "Administrateur" : "Invité";
+  const accessTone = { "actif": "ok", "désactivé": "off", "expiré": "bad" };
+  function accessMeta(a) {
+    return [a.ip,
+      a.last_handshake ? "dernière connexion " + ago(a.last_handshake) : "jamais connecté",
+      a.expires ? (a.status === "expiré" ? "expiré le " : "expire le ") + when(a.expires) : "sans expiration"];
+  }
+  // accessForm : boîte de dialogue d'un changement, avec le mot de passe en dernier.
+  function accessForm(o) {
+    if ($("dialog[open]")) return;
+    closeMenus();
+    const pw = el("input", { id: "ac-pw", type: "password", autocomplete: "current-password", required: true, "aria-describedby": "ac-pw-help ac-err" });
+    const err = el("p", { id: "ac-err", class: "form-error small", role: "alert", hidden: true });
+    const submit = el("button", { type: "submit", class: "btn " + (o.danger ? "btn-danger" : "btn-primary") }, el("span", { class: "label", text: o.submit }));
+    let d;
+    const fail = (m, focus) => { err.hidden = false; err.textContent = m; (focus || pw).focus(); };
+    const form = el("form", { class: "access-form", novalidate: true, onsubmit: async (e) => {
+      e.preventDefault();
+      const body = o.collect ? o.collect() : {};
+      if (typeof body === "string") return fail(body, o.focus && o.focus());
+      if (!pw.value) return fail("Saisis ton mot de passe : chaque changement d'accès le demande.");
+      err.hidden = true;
+      body.password = pw.value;
+      let failed = null;
+      const r = await busy(submit, o.working, async () => {
+        try { return await api("POST", o.path, body); }
+        catch (x) { if (x.code === 401) throw x; failed = x.message; return null; }
+      });
+      pw.value = "";
+      if (!r) { fail(failed ? failed.charAt(0).toUpperCase() + failed.slice(1) + "." : "Échec."); return; }
+      if (S.access) { S.access.peers = r.peers || S.access.peers; S.access.firewall = r.firewall || S.access.firewall; }
+      d.close();
+      if (o.done) o.done(r);
+    } },
+      el("h2", { id: "dlg-title", text: o.title }),
+      o.intro ? el("p", { class: "muted", text: o.intro }) : null,
+      ...(o.fields || []),
+      el("div", { class: "field" }, el("label", { for: "ac-pw", text: "Ton mot de passe" }), pw,
+        el("p", { id: "ac-pw-help", class: "small muted", text: "Vérifié par le service d'accès du VPS, pas par l'interface." })),
+      err,
+      el("div", { class: "dialog-actions" }, el("button", { type: "button", class: "btn btn-quiet", onclick: () => d.close() }, "Annuler"), submit));
+    d = el("dialog", { class: "dialog dialog-access", "aria-labelledby": "dlg-title" }, form);
+    d.addEventListener("close", () => { d.remove(); render(true); });
+    document.body.append(d);
+    d.showModal();
+    const first = o.focus ? o.focus() : pw;
+    (first || pw).focus();
+  }
+  function createAccess() {
+    const fw = S.access.firewall || {};
+    const guestsOk = fw.state !== "inactif";
+    const name = el("input", { id: "ac-name", type: "text", autocomplete: "off", spellcheck: "false", autocapitalize: "none",
+      maxlength: "32", pattern: "[a-z0-9][a-z0-9-]*", "aria-describedby": "ac-name-help", placeholder: "tablette, marie-tel…" });
+    const seg = (nm, items, val) => el("div", { class: "seg" }, items.map(([v, t, off]) => el("label", { class: "seg-item" },
+      el("input", { type: "radio", name: nm, value: v, checked: v === val, disabled: !!off }), el("span", { text: t }))));
+    const roles = seg("ac-role", [["admin", "Administrateur"], ["invite", "Invité", !guestsOk]], "admin");
+    const exp = seg("ac-exp", [["1", "1 jour"], ["7", "7 jours"], ["30", "30 jours"], ["0", "Jamais"]], "0");
+    const roleHelp = el("p", { class: "small muted", text: guestsOk ? "Un invité (un étudiant) ne voit que les previews qu'il lance : ni celles des autres, ni l'interface d'administration, ni SSH."
+      : "Invité indisponible : active d'abord le pare-feu de wg0, sans lequel un invité joindrait SSH et tous les ports." });
+    roles.addEventListener("change", () => {
+      const guest = $("input[name=ac-role]:checked", roles).value === "invite";
+      $("input[name=ac-exp][value='" + (guest ? "7" : "0") + "']", exp).checked = true;
+    });
+    accessForm({ title: "Nouvel accès", submit: "Créer l'accès", working: "Création…", path: "/api/access",
+      intro: "Une paire de clés est créée sur le VPS. Le fichier de l'appareil s'affiche une seule fois ; sa clé privée n'est gardée nulle part.",
+      fields: [
+        el("div", { class: "field" }, el("label", { for: "ac-name", text: "Nom de l'appareil" }), name,
+          el("p", { id: "ac-name-help", class: "small muted", text: "Minuscules, chiffres et tirets, 32 caractères au plus." })),
+        el("fieldset", { class: "field" }, el("legend", { text: "Rôle" }), roles, roleHelp),
+        el("fieldset", { class: "field" }, el("legend", { text: "Expiration" }), exp)],
+      focus: () => name,
+      collect: () => {
+        const n = name.value.trim();
+        if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(n)) return "Nom invalide : minuscules, chiffres et tirets, sans tiret au début.";
+        const role = $("input[name=ac-role]:checked", roles).value;
+        return { name: n, role, expires_days: Number($("input[name=ac-exp]:checked", exp).value) };
+      },
+      done: (r) => { toast("Accès " + r.peer.name + " créé"); confDialog(r.peer, r.conf); } });
+  }
+  // Le fichier client : QR code pour un téléphone, téléchargement pour un
+  // ordinateur. Rien ne le garde après la fermeture.
+  function confDialog(peer, conf) {
+    let url = URL.createObjectURL(new Blob([conf], { type: "text/plain" }));
+    const file = peer.name + ".conf";
+    const d = el("dialog", { class: "dialog dialog-conf", "aria-labelledby": "dlg-title" },
+      el("h2", { id: "dlg-title", text: "Accès « " + peer.name + " » prêt" }),
+      el("p", { class: "conf-warn" }, icon("alert", 18), el("span", { text: "Il ne s'affichera plus : ce fichier contient la clé privée de l'appareil. Importe-le maintenant, sur cet appareil seulement." })),
+      el("div", { class: "conf-body" },
+        window.QR ? el("div", { class: "conf-qr" }, QR.svg(conf, "QR code du fichier WireGuard de " + peer.name)) : null,
+        el("div", { class: "conf-how" },
+          el("p", {}, el("strong", { text: "Téléphone" }), " : application WireGuard, ", el("em", { text: "+" }), ", puis ", el("em", { text: "Scanner un QR code" }), "."),
+          el("p", {}, el("strong", { text: "Ordinateur" }), " : télécharge le fichier et importe-le dans WireGuard."),
+          el("p", { class: "small muted", text: roleText(peer.role) + " · " + peer.ip + (peer.expires ? " · expire le " + when(peer.expires) : "") }),
+          el("div", { class: "btn-row" },
+            el("a", { class: "btn", href: url, download: file, "data-k": "conf-dl" }, icon("download", 18), el("span", { class: "label", text: "Télécharger " + file }))))),
+      el("div", { class: "dialog-actions" }, el("button", { type: "button", class: "btn btn-primary", onclick: () => d.close() }, "C'est importé, fermer")));
+    d.addEventListener("cancel", (e) => e.preventDefault()); // Échap ne ferme pas par accident
+    d.addEventListener("close", () => { URL.revokeObjectURL(url); url = null; conf = null; d.remove(); render(true); });
+    document.body.append(d);
+    d.showModal();
+  }
+  function accessActions(a) {
+    const items = [
+      { icon: "file", label: "Renommer", run: () => {
+        const name = el("input", { id: "ac-name", type: "text", value: a.name, autocomplete: "off", spellcheck: "false", autocapitalize: "none", maxlength: "32" });
+        accessForm({ title: "Renommer " + a.name, submit: "Renommer", working: "Renommage…", path: "/api/access/" + a.id + "/rename",
+          fields: [el("div", { class: "field" }, el("label", { for: "ac-name", text: "Nouveau nom" }), name)], focus: () => name,
+          collect: () => /^[a-z0-9][a-z0-9-]{0,31}$/.test(name.value.trim()) ? { name: name.value.trim() } : "Nom invalide : minuscules, chiffres et tirets.",
+          done: () => toast("Accès renommé") });
+      } },
+    ];
+    if (!a.current) {
+      if (a.status === "désactivé") items.push({ icon: "play", label: "Réactiver", run: () => accessForm({ title: "Réactiver " + a.name, submit: "Réactiver",
+        working: "Réactivation…", path: "/api/access/" + a.id + "/enable", intro: "L'appareil pourra se reconnecter avec son fichier actuel.", done: () => toast(a.name + " réactivé") }) });
+      else if (a.status === "actif") items.push({ icon: "stop", label: "Désactiver", run: () => accessForm({ title: "Désactiver " + a.name, submit: "Désactiver",
+        working: "Désactivation…", path: "/api/access/" + a.id + "/disable", danger: true,
+        intro: "L'appareil est coupé tout de suite, sessions de l'interface comprises. Son fichier reste valable : tu pourras le réactiver.", done: () => toast(a.name + " désactivé : coupé") }) });
+      items.push("-", { icon: "x", label: "Révoquer", danger: true, run: () => accessForm({ title: "Révoquer " + a.name + " ?", submit: "Révoquer",
+        working: "Révocation…", path: "/api/access/" + a.id + "/revoke", danger: true,
+        intro: "L'appareil est coupé tout de suite et sa clé est effacée du VPS : son fichier ne marchera plus. Pour le reconnecter, il faudra un nouvel accès.",
+        done: () => toast(a.name + " révoqué : coupé") }) });
+    }
+    return menu("Actions pour " + a.name, items, "ac-menu-" + a.id);
+  }
+  function firewallBox(fw) {
+    if (!fw || fw.state === "actif") return el("p", { class: "fw-ok" }, icon("shield", 18),
+      el("span", { text: "Pare-feu de wg0 actif : un invité ne joint que le port 80, et seulement ses previews. SSH et les autres ports lui sont fermés." }));
+    const pending = fw.state === "en attente";
+    const btn = button("btn-primary", "shield", pending ? "Confirmer le pare-feu" : "Activer à l'essai", () => accessForm(pending
+      ? { title: "Confirmer le pare-feu", submit: "Confirmer", working: "Confirmation…", path: "/api/access/firewall/confirm",
+        intro: "Tu vois cette page par WireGuard : ton accès marche avec le pare-feu. Une fois confirmé, il reste en place, redémarrages compris.",
+        done: () => toast("Pare-feu confirmé") }
+      : { title: "Activer le pare-feu de wg0", submit: "Activer à l'essai", working: "Activation…", path: "/api/access/firewall/arm",
+        intro: "Il ne touche qu'au trafic qui arrive par WireGuard : SSH par l'adresse publique reste ouvert. Sans confirmation dans les 3 minutes, il est retiré tout seul.",
+        done: () => toast("Pare-feu à l'essai : confirme-le") }), { "data-k": "fw" });
+    return el("div", { class: "notice " + (pending ? "notice-warn" : "notice-bad"), role: pending ? "status" : null },
+      icon(pending ? "shield" : "alert", 22),
+      el("h2", { text: pending ? "Pare-feu à l'essai" : "Pare-feu de wg0 inactif" }),
+      el("p", { text: pending ? "Retour arrière automatique " + (fw.rollback_at ? "à " + new Date(fw.rollback_at).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" }) + " " : "")
+        + "si tu ne confirmes pas. Si tu lis ceci, ton accès passe : confirme."
+        : "Sans lui, un invité joindrait SSH et tous les ports du VPS : la création d'invités est bloquée. Les administrateurs ne sont pas concernés." }),
+      el("div", { class: "acts" }, btn));
+  }
+  function accessPage() {
+    const head = [el("a", { class: "back", href: "#", "data-k": "back" }, icon("back", 18), "Previews"),
+      el("div", { class: "page-head" }, el("h1", { text: "Accès WireGuard", tabindex: "-1", "data-k": "title" }),
+        el("p", { text: "Les appareils qui joignent le VPS. Chaque changement demande ton mot de passe." }))];
+    const a = S.access;
+    if (!a) return [...head, el("p", { class: "muted", role: "status", text: "Chargement…" })];
+    if (!a.available) return [...head, el("div", { class: "notice notice-bad", role: "alert" }, icon("alert", 22),
+      el("h2", { text: "Service d'accès injoignable" }),
+      el("p", { text: (a.error || "").replace(/`/g, "") }),
+      el("div", { class: "acts" }, copyButton("sudo deploy/install.sh access", "Copier la commande")))];
+    const add = button("btn-primary", "plus", "Nouvel accès", createAccess, { "data-k": "ac-new" });
+    const rows = (a.peers || []).map((x) => el("li", { class: "sess acc" + (x.current ? " sess-current" : "") },
+      el("div", { class: "sess-body" },
+        el("div", { class: "sess-title" }, el("strong", { text: x.name }),
+          el("span", { class: "badge" + (x.role === "admin" ? "" : " badge-guest"), text: roleText(x.role) }),
+          x.current ? el("span", { class: "badge", text: "Cet appareil" }) : null,
+          el("span", { class: "status tone-" + (accessTone[x.status] || "off") }, el("i", { class: "dot", "aria-hidden": "true" }), x.status.charAt(0).toUpperCase() + x.status.slice(1))),
+        el("div", { class: "sess-meta" }, accessMeta(x).map((t) => el("span", { text: t })))),
+      accessActions(x)));
+    return [...head, firewallBox(a.firewall), el("div", { class: "acts acc-acts" }, add),
+      rows.length ? el("ul", { class: "sessions" }, rows) : el("p", { class: "muted", text: "Aucun accès." }),
+      el("p", { class: "p-note small", text: "Administrateurs : .2 à .127, tout le VPS. Invités : .128 à .254, le port 80 seulement, et leurs propres previews. Le rôle se lit dans l'adresse WireGuard, que l'appareil ne peut pas choisir." })];
   }
 
   function offline() {
@@ -962,15 +1147,15 @@
   function render(force) {
     if (!force && ($(".menu:not([hidden])") || $("dialog[open]"))) return;
     const p = S.current && S.list ? S.list.find((x) => x.id === S.current) : null;
-    const view = S.booting ? "boot" : !S.token ? "login" : S.page === "sessions" ? "sessions" : S.offline ? "offline" : S.loadError && !S.current ? "failed" : !S.list ? "loading" : S.current ? "detail" : "home";
-    const key = JSON.stringify([view, S.current, view === "login" ? S.loginMessage : view === "sessions" ? S.sessions : S.list, S.loadError, S.shares, S.sharePw.size,
+    const view = S.booting ? "boot" : !S.token ? "login" : S.page === "sessions" ? "sessions" : S.page === "access" ? "access" : S.offline ? "offline" : S.loadError && !S.current ? "failed" : !S.list ? "loading" : S.current ? "detail" : "home";
+    const key = JSON.stringify([view, S.current, view === "login" ? S.loginMessage : view === "sessions" ? S.sessions : view === "access" ? S.access : S.list, S.loadError, S.shares, S.sharePw.size,
       p && p.state === "failed" ? usefulError(p) : null, Math.floor(Date.now() / 30000)]);
     if (!force && key === S.key) return;
     S.key = key;
     const active = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.k : null;
     header();
     const content = view === "boot" ? [el("p", { class: "muted", role: "status", text: "Connexion…" })]
-      : view === "login" ? login(S.loginMessage) : view === "sessions" ? sessionsPage() : view === "offline" ? offline() : view === "failed" ? loadFailed()
+      : view === "login" ? login(S.loginMessage) : view === "sessions" ? sessionsPage() : view === "access" ? accessPage() : view === "offline" ? offline() : view === "failed" ? loadFailed()
       : view === "loading" ? loading() : view === "detail" ? detail(p) : home();
     const logBox = S.log && S.log.view ? $(".log", S.log.view.node) : null;
     const top = logBox ? logBox.scrollTop : 0;
@@ -979,12 +1164,13 @@
     if (logBox) logBox.scrollTop = top;
     if (active) { const n = $("[data-k='" + CSS.escape(active) + "']"); if (n && n !== document.activeElement) n.focus({ preventScroll: true }); }
     const todo = S.list ? S.list.filter((x) => group(x) === "todo").length : 0;
-    document.title = view === "sessions" ? "Sessions · preview" : view === "detail" && p ? p.branch + " · preview" : todo ? "(" + todo + ") preview" : "preview";
+    document.title = view === "sessions" ? "Sessions · preview" : view === "access" ? "Accès · preview" : view === "detail" && p ? p.branch + " · preview" : todo ? "(" + todo + ") preview" : "preview";
   }
 
   async function refresh() {
     if (!S.token) return;
     if (S.page === "sessions") loadSessions();
+    if (S.page === "access") loadAccess();
     try {
       const [list, shares] = await Promise.all([api("GET", "/api/previews"), api("GET", "/api/shares").catch((e) => { if (e.code === 401 || e.code === 0) throw e; return null; })]);
       S.list = list; S.loadError = null; S.offline = false;
@@ -1009,7 +1195,7 @@
   }
   function logout(message) {
     if (S.token) fetch("/api/logout", { method: "POST", headers: authHeaders() }).catch(() => {});
-    S.token = null; S.sessions = null; S.list = null; S.loadError = null; S.offline = false; S.shares = []; S.sharePw.clear();
+    S.token = null; S.sessions = null; S.access = null; S.list = null; S.loadError = null; S.offline = false; S.shares = []; S.sharePw.clear();
     stopLogs();
     clearTimeout(S.timer);
     for (const v of blobs.values()) if (typeof v === "string") URL.revokeObjectURL(v);

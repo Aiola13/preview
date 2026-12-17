@@ -30,6 +30,10 @@ type Proxy struct {
 	Allow      *net.IPNet
 	// OnRequest est appelé à chaque requête vers une preview (dernière activité).
 	OnRequest func(label string)
+	// Gate décide, d'après l'IP de la connexion, si elle peut joindre ce
+	// label (l'interface comprise). Rend "" pour laisser passer, sinon la
+	// raison du refus. Nil : tout le réseau autorisé passe.
+	Gate func(ip net.IP, label string) string
 
 	ctx      context.Context
 	mu       sync.RWMutex
@@ -187,8 +191,25 @@ func (p *Proxy) labelOf(hostport string) string {
 	return label
 }
 
+// denied applique Gate avant toute autre réponse : un invité n'apprend même
+// pas quelles previews existent.
+func (p *Proxy) denied(w http.ResponseWriter, r *http.Request, label string) bool {
+	if p.Gate == nil {
+		return false
+	}
+	why := p.Gate(ClientIP(r), label)
+	if why == "" {
+		return false
+	}
+	page(w, http.StatusForbidden, "Accès refusé", html.EscapeString(why))
+	return true
+}
+
 func (p *Proxy) serveHost(w http.ResponseWriter, r *http.Request) {
 	label := p.labelOf(r.Host)
+	if p.denied(w, r, label) {
+		return
+	}
 	p.mu.RLock()
 	port, ok := p.routes[label]
 	_, local := p.handlers[label]
@@ -262,6 +283,9 @@ func (p *Proxy) Publish(_ context.Context, r Route) error {
 	p.byPort[r.Label] = &portListener{port: r.Port, cancel: cancel}
 	label, port := r.Label, r.Port
 	go p.serve(ctx, net.JoinHostPort(p.ListenIP, strconv.Itoa(port)), http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if p.denied(w, req, label) {
+			return
+		}
 		p.forward(w, req, label, port)
 	}))
 	return nil

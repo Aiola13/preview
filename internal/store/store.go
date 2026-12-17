@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -91,6 +92,10 @@ CREATE TABLE IF NOT EXISTS images (
 );
 `
 
+var migrations = []string{
+	`ALTER TABLE sessions ADD COLUMN access TEXT NOT NULL DEFAULT ''`,
+}
+
 func Open(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
 	if err != nil {
@@ -100,6 +105,13 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// Colonnes ajoutées après coup : sans effet si elles existent déjà.
+	for _, m := range migrations {
+		if _, err := db.Exec(m); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			db.Close()
+			return nil, err
+		}
 	}
 	return &Store{db: db}, nil
 }
@@ -380,14 +392,15 @@ type Session struct {
 	CreatedAt time.Time
 	LastSeen  time.Time
 	ExpiresAt time.Time
+	Access    string // accès WireGuard qui tenait l'IP à l'ouverture : la session tombe s'il change
 }
 
-const sessionCols = `id, hash, ip, agent, created_at, last_seen, expires_at`
+const sessionCols = `id, hash, ip, agent, created_at, last_seen, expires_at, access`
 
 func scanSession(row interface{ Scan(...any) error }) (*Session, error) {
 	var x Session
 	var c, l, e int64
-	err := row.Scan(&x.ID, &x.Hash, &x.IP, &x.Agent, &c, &l, &e)
+	err := row.Scan(&x.ID, &x.Hash, &x.IP, &x.Agent, &c, &l, &e, &x.Access)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -399,8 +412,13 @@ func scanSession(row interface{ Scan(...any) error }) (*Session, error) {
 }
 
 func (s *Store) SaveSession(x *Session) error {
-	_, err := s.db.Exec(`INSERT INTO sessions (`+sessionCols+`) VALUES (?,?,?,?,?,?,?)`,
-		x.ID, x.Hash, x.IP, x.Agent, x.CreatedAt.Unix(), x.LastSeen.Unix(), x.ExpiresAt.Unix())
+	_, err := s.db.Exec(`INSERT INTO sessions (`+sessionCols+`) VALUES (?,?,?,?,?,?,?,?)`,
+		x.ID, x.Hash, x.IP, x.Agent, x.CreatedAt.Unix(), x.LastSeen.Unix(), x.ExpiresAt.Unix(), x.Access)
+	return err
+}
+
+func (s *Store) SetSessionAccess(id, access string) error {
+	_, err := s.db.Exec(`UPDATE sessions SET access = ? WHERE id = ?`, access, id)
 	return err
 }
 

@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"preview/internal/access"
 	"preview/internal/api"
 	"preview/internal/config"
 	"preview/internal/daemonconf"
@@ -62,6 +63,8 @@ type Daemon struct {
 	cleanMu   sync.Mutex // un nettoyage à la fois
 
 	sh *shares // partages publics, nil si indisponible
+
+	acc *accessCache // accès WireGuard (service preview-access), nil hors mode wireguard
 }
 
 const uiLabel = "dev"
@@ -98,6 +101,8 @@ func Run() error {
 		_, allow, _ := net.ParseCIDR(dc.AllowNet)
 		px := &publish.Proxy{ListenIP: dc.ListenIP, HTTPPort: dc.HTTPPort, BaseDomain: dc.BaseDomain,
 			ByPort: dc.Addressing == daemonconf.AddrPort, Allow: allow, OnRequest: d.touch}
+		d.acc = newAccessCache(access.SocketPath)
+		px.Gate = d.gate
 		px.Start(ctx)
 		d.pub = px
 	}

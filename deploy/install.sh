@@ -7,16 +7,23 @@
 #   sudo deploy/install.sh wg-setup          utilisateur dev, WireGuard (wg0, 10.77.0.1/24, 51820/udp)
 #   sudo deploy/install.sh podman            Podman sans root pour les builds artifact
 #   sudo deploy/install.sh go                Go pour dev, dans ~/.local/go (somme SHA-256 vérifiée)
-#   sudo deploy/install.sh build             compile preview en tant que dev, dans ~/.local/bin
+#   sudo deploy/install.sh build             compile en tant que dev ; daemon et preview-access installés
+#                                            en root (/usr/local/lib/preview, /usr/local/sbin), CLI dans ~/.local/bin
 #   sudo deploy/install.sh config            config du daemon par défaut, si absente
 #   sudo deploy/install.sh daemon            linger pour dev et service systemd preview
 #   sudo deploy/install.sh playwright        Chromium (paquet Debian) et Playwright pour preview check
 #   sudo deploy/install.sh cloudflared       cloudflared (dépôt apt de Cloudflare) pour preview share
 #   sudo deploy/install.sh harden            coupe LLMNR et mDNS de systemd-resolved
 #   sudo deploy/install.sh check             vérifie l'installation, sans rien modifier
-#   sudo deploy/install.sh wg-add <nom>      ajoute un appareil, écrit ~/wireguard-clients/<nom>.conf
-#   sudo deploy/install.sh wg-remove <nom>   retire un appareil sans couper les autres
-#   sudo deploy/install.sh wg-list           appareils connus et dernier échange
+#   sudo deploy/install.sh access-deps       nftables (le paquet seul, son service reste désactivé)
+#   sudo deploy/install.sh access            service root preview-access, mot de passe d'accès,
+#                                            pare-feu de wg0 à l'essai (retiré seul après 3 min sans confirmation)
+#   sudo deploy/install.sh access-confirm    confirme le pare-feu de wg0 (aussi possible depuis la page Accès)
+#   sudo deploy/install.sh access-off        retire le pare-feu de wg0 et coupe les invités (urgence)
+#   sudo deploy/install.sh wg-add <nom> [admin|invite]
+#                                            ajoute un appareil, écrit ~/wireguard-clients/<nom>.conf
+#   sudo deploy/install.sh wg-remove <nom>   révoque un appareil sans couper les autres
+#   sudo deploy/install.sh wg-list           appareils connus, rôle, dernier échange
 #
 # Les fichiers clients vont dans le dossier de l'utilisateur SSH : $CLIENT_USER,
 # par défaut celui qui a lancé sudo, sinon root.
@@ -31,6 +38,11 @@ ENDPOINT_HOST=vps.example.org
 CLIENT_USER=${CLIENT_USER:-${SUDO_USER:-root}}
 DEV_USER=dev
 GO_VERSION=1.27.5
+# Binaires lancés par systemd : à root, pour qu'un process de dev ne puisse pas
+# les remplacer (et lire au passage le mot de passe tapé dans l'interface).
+DAEMON_BIN=/usr/local/lib/preview/preview
+ACCESS_BIN=/usr/local/sbin/preview-access
+ACCESS_UNIT=/etc/systemd/system/preview-access.service
 REPO=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 
 die() { echo "erreur : $*" >&2; exit 1; }
@@ -110,7 +122,7 @@ EOF
   echo "wg0 actif : $WG_NET.1, port $WG_PORT/udp, clé publique $(server_pubkey)"
 }
 
-cmd_wg_add() {
+wg_add_direct() {
   local name=${1:-}
   valid_name "$name"
   [ -f "$WG_CONF" ] || die "lance d'abord wg-setup"
@@ -169,7 +181,7 @@ EOF
   echo "appareil $name ajouté : $ip, fichier $dir/$name.conf"
 }
 
-cmd_wg_remove() {
+wg_remove_direct() {
   local name=${1:-}
   valid_name "$name"
   [ -f "$WG_CONF" ] || die "WireGuard n'est pas installé"
@@ -188,7 +200,7 @@ cmd_wg_remove() {
   echo "appareil $name retiré"
 }
 
-cmd_wg_list() {
+wg_list_direct() {
   [ -f "$WG_CONF" ] || die "WireGuard n'est pas installé"
   local name pub ip hs
   while read -r name; do
@@ -200,12 +212,152 @@ cmd_wg_list() {
   done < <(sed -n 's/^# BEGIN peer //p' "$WG_CONF")
 }
 
+# access_on : le service d'accès gère wg0 ; plus rien ne doit écrire wg0.conf à côté.
+access_on() { [ -f /var/lib/preview-access/state.json ]; }
+access_ready() {
+  systemctl is-active --quiet preview-access.service || die "preview-access.service est arrêté : systemctl start preview-access"
+}
+
+cmd_wg_add() {
+  local name=${1:-} role=${2:-admin}
+  valid_name "$name"
+  case "$role" in admin|invite) ;; *) die "rôle invalide : $role (admin ou invite)" ;; esac
+  if ! access_on; then
+    [ "$role" = admin ] || die "un invité demande le service d'accès et son pare-feu : lance d'abord access"
+    wg_add_direct "$name"; return
+  fi
+  access_ready
+  local dir group conf
+  dir=$(client_dir)
+  group=$(id -gn "$CLIENT_USER")
+  install -d -m 700 -o "$CLIENT_USER" -g "$group" "$dir"
+  # La clé privée ne passe que par ce fichier, en 600 dès sa création.
+  conf=$(umask 077; mktemp "$dir/.$name.XXXXXX")
+  if ! "$ACCESS_BIN" add "$name" --role "$role" > "$conf"; then rm -f "$conf"; die "création refusée"; fi
+  chown "$CLIENT_USER:$group" "$conf"
+  mv "$conf" "$dir/$name.conf"
+  echo "fichier $dir/$name.conf"
+}
+
+cmd_wg_remove() {
+  local name=${1:-}
+  valid_name "$name"
+  if ! access_on; then wg_remove_direct "$name"; return; fi
+  access_ready
+  "$ACCESS_BIN" revoke "$name"
+  rm -f "$(client_dir)/$name.conf"
+  echo "appareil $name révoqué"
+}
+
+cmd_wg_list() {
+  if ! access_on; then wg_list_direct; return; fi
+  access_ready
+  "$ACCESS_BIN" list
+}
+
+# access-deps : nft, pour le pare-feu de wg0. Le service nftables de Debian
+# n'est pas activé : son fichier commence par « flush ruleset ».
+cmd_access_deps() {
+  if ! command -v nft >/dev/null; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nftables
+  fi
+  if systemctl is-enabled --quiet nftables.service 2>/dev/null; then
+    echo "attention : nftables.service est activé ; son « flush ruleset » au démarrage retirerait le pare-feu de wg0 jusqu'au lancement de preview-access"
+  fi
+  nft --version
+}
+
+# access : le service root qui seul modifie wg0, wg0.conf et le pare-feu de wg0.
+# Ne coupe jamais l'accès en cours : SSH par l'IP publique n'est pas filtré, et
+# le pare-feu est posé à l'essai, retiré tout seul sans confirmation.
+cmd_access() {
+  need_dev
+  [ -f "$WG_CONF" ] || die "lance d'abord wg-setup"
+  cmd_access_deps
+  cmd_build
+  [ -x "$ACCESS_BIN" ] || die "$ACCESS_BIN absent"
+
+  # Mot de passe d'accès : son propre hash, lisible par root seul. Celui de
+  # l'interface (~dev/.config/preview) ne compte pas : dev peut le réécrire.
+  if [ ! -s /etc/preview/access-password ]; then
+    [ -t 0 ] || die "à lancer dans un terminal : le mot de passe d'accès se tape au clavier"
+    echo "Mot de passe d'accès : demandé à chaque changement dans la page Accès."
+    echo "Tu peux reprendre celui de l'interface."
+    install -d -m 700 /etc/preview
+    "$ACCESS_BIN" set-password
+  fi
+
+  # Copie de wg0.conf avant que le service ne le gère, une seule fois.
+  [ -f "$WG_CONF.avant-preview-access" ] || install -m 600 "$WG_CONF" "$WG_CONF.avant-preview-access"
+
+  local tmp uid
+  uid=$(id -u "$DEV_USER")
+  tmp=$(mktemp)
+  cat > "$tmp" <<EOF
+# Géré par preview/deploy/install.sh
+[Unit]
+Description=preview : accès WireGuard (service root)
+# Avant wg0 au démarrage : le pare-feu est posé avant que le premier invité arrive.
+Before=wg-quick@$WG_IF.service preview.service
+
+[Service]
+ExecStart=$ACCESS_BIN serve --group $DEV_USER --endpoint $ENDPOINT_HOST:$WG_PORT --server-ip $WG_NET.1
+Restart=on-failure
+RestartSec=2
+UMask=0077
+RuntimeDirectory=preview-access
+RuntimeDirectoryMode=0750
+StateDirectory=preview-access
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=$WG_DIR /etc/preview
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_FOWNER
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  if ! cmp -s "$tmp" "$ACCESS_UNIT"; then
+    install -m 644 "$tmp" "$ACCESS_UNIT"
+    systemctl daemon-reload
+    echo "$ACCESS_UNIT écrit"
+  fi
+  rm -f "$tmp"
+  systemctl enable --quiet preview-access.service
+  systemctl restart preview-access.service
+  local i
+  for i in $(seq 1 50); do [ -S /run/preview-access/sock ] && break; sleep 0.2; done
+  "$ACCESS_BIN" list || { journalctl -u preview-access.service -n 20 --no-pager; die "preview-access ne répond pas"; }
+
+  # Le daemon passe sur le binaire de root.
+  cmd_daemon
+
+  if [[ "$("$ACCESS_BIN" list | head -1)" == *": actif"* ]]; then
+    echo "pare-feu de wg0 déjà confirmé"
+    return 0
+  fi
+  "$ACCESS_BIN" arm-firewall
+  cat <<EOF
+
+Pare-feu de wg0 posé À L'ESSAI. Sans confirmation, il est retiré tout seul dans 3 minutes.
+  1. Garde cette session SSH ouverte (SSH par l'IP publique n'est pas filtré).
+  2. Depuis ton pc ou ton téléphone, par WireGuard, ouvre http://dev.${WG_NET//./-}-1.nip.io/#/acces
+  3. Si la page s'affiche, clique « Confirmer le pare-feu » (ou : sudo deploy/install.sh access-confirm).
+EOF
+}
+
+cmd_access_confirm() { access_ready; "$ACCESS_BIN" confirm-firewall; }
+cmd_access_off() { access_ready; "$ACCESS_BIN" firewall-off; }
+
 cmd_daemon() {
   id "$DEV_USER" >/dev/null 2>&1 || die "l'utilisateur $DEV_USER n'existe pas : lance d'abord wg-setup"
   local uid home bin unit=/etc/systemd/system/preview.service tmp
   uid=$(id -u "$DEV_USER")
   home=$(getent passwd "$DEV_USER" | cut -d: -f6)
-  bin=$home/.local/bin/preview
+  bin=$DAEMON_BIN
   [ -x "$bin" ] || die "$bin absent : lance d'abord build"
 
   # Le gestionnaire systemd de dev tourne sans session ouverte : les previews
@@ -316,26 +468,57 @@ cmd_go() {
   echo "Go $GO_VERSION installé dans $goroot"
 }
 
-# build compile le dépôt en tant que dev. Le service n'est relancé que si le
-# binaire a changé ; les previews continuent de tourner pendant ce temps.
+# build compile le dépôt en tant que dev, puis installe les binaires lancés
+# par systemd en root : dev ne peut plus les remplacer. Le dépôt, lui,
+# appartient à dev : on montre ce qui est compilé. Un service n'est relancé
+# que si son binaire a changé ; les previews continuent de tourner.
 cmd_build() {
   need_dev
-  local bin
-  bin="$(dev_home)/.local/bin/preview"
+  local out home
+  home=$(dev_home)
+  out=$home/.cache/preview-build
   [ "$(stat -c %U "$REPO")" = "$DEV_USER" ] || die "$REPO doit appartenir à $DEV_USER"
-  as_dev sh -c "set -e; cd '$REPO'; mkdir -p ~/.local/bin
-    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ~/.local/bin/preview.new ./cmd/preview"
-  if cmp -s "$bin.new" "$bin"; then
-    rm -f "$bin.new"
-    echo "preview déjà à jour"
+  echo "compilation de $(as_dev git -C "$REPO" log -1 --format='%h %s' 2>/dev/null || echo '?')"
+  if [ -n "$(as_dev git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    echo "attention : modifications non commitées dans $REPO, compilées aussi :"
+    as_dev git -C "$REPO" status --short --untracked-files=no | sed 's/^/  /'
+  fi
+  as_dev sh -c "set -e; cd '$REPO'; mkdir -p '$out' ~/.local/bin
+    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o '$out/preview' ./cmd/preview
+    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o '$out/preview-access' ./cmd/preview-access"
+  # CLI de dev : une copie, que dev peut remplacer sans effet sur les services.
+  local changed=""
+  if ! cmp -s "$out/preview" "$home/.local/bin/preview"; then
+    as_dev install -m 755 "$out/preview" "$home/.local/bin/preview"
+    changed=" cli"
+  fi
+  install -d -m 755 "$(dirname "$DAEMON_BIN")"
+  if ! cmp -s "$out/preview" "$DAEMON_BIN"; then
+    install -o root -g root -m 755 "$out/preview" "$DAEMON_BIN"
+    changed="$changed preview"
+  fi
+  if ! cmp -s "$out/preview-access" "$ACCESS_BIN"; then
+    install -o root -g root -m 755 "$out/preview-access" "$ACCESS_BIN"
+    changed="$changed preview-access"
+  fi
+  if [ -z "$changed" ]; then
+    echo "binaires déjà à jour"
     return 0
   fi
-  mv "$bin.new" "$bin"
-  echo "preview compilé : $bin"
-  if systemctl is-active --quiet preview.service; then
-    systemctl restart preview.service
-    echo "preview.service relancé (les previews continuent de tourner)"
-  fi
+  echo "installé :$changed ($DAEMON_BIN, $ACCESS_BIN, à root)"
+  case "$changed" in *preview-access*)
+    if systemctl is-active --quiet preview-access.service; then
+      systemctl restart preview-access.service
+      echo "preview-access.service relancé (pare-feu et accès inchangés)"
+    fi ;;
+  esac
+  case " $changed " in *" preview "*|*" cli "*)
+    # Avant access, le service tourne encore depuis la copie de dev.
+    if systemctl is-active --quiet preview.service; then
+      systemctl restart preview.service
+      echo "preview.service relancé (les previews continuent de tourner)"
+    fi ;;
+  esac
 }
 
 cmd_config() {
@@ -474,6 +657,28 @@ cmd_check() {
   if [ -z "$public" ]; then ok "rien d'autre que SSH (22/tcp) et WireGuard ($WG_PORT/udp) sur les IP publiques"
   else ko "écoute aussi sur les IP publiques : $(echo "$public" | tr '\n' ' ')"; fi
 
+  echo "Accès"
+  if systemctl cat preview.service 2>/dev/null | grep -q "ExecStart=$DAEMON_BIN "; then
+    [ "$(stat -c %U "$DAEMON_BIN")" = root ] && ok "daemon lancé depuis $DAEMON_BIN, à root" || ko "$DAEMON_BIN n'appartient pas à root"
+  else
+    ko "le daemon tourne depuis un binaire que dev peut remplacer : lance access (ou daemon)"
+  fi
+  if [ -f "$ACCESS_UNIT" ]; then
+    systemctl is-active --quiet preview-access && ok "preview-access actif" || ko "preview-access inactif"
+    systemctl is-enabled --quiet preview-access && ok "preview-access lancé au démarrage" || ko "preview-access pas lancé au démarrage"
+    [ "$(stat -c %a /etc/preview/access-password 2>/dev/null)" = 600 ] && ok "mot de passe d'accès défini (root seul)" || ko "mot de passe d'accès absent"
+    local fw
+    fw=$("$ACCESS_BIN" list 2>/dev/null | head -1 || true)
+    case "$fw" in
+      *": actif"*) ok "$fw" ;;
+      *"en attente"*) printf '  ATTENTION %s : confirme-le\n' "$fw" ;;
+      *) ko "${fw:-pare-feu de wg0 : inconnu} : les invités sont coupés" ;;
+    esac
+    nft list table inet preview_access >/dev/null 2>&1 && ok "table nftables preview_access posée" || ko "table nftables preview_access absente"
+  else
+    printf '  info    %s\n' "service d'accès non installé : lance access pour la page Accès et les invités"
+  fi
+
   echo "Partage"
   command -v cloudflared >/dev/null && ok "$(cloudflared --version 2>/dev/null | head -1)" || ko "cloudflared absent : lance cloudflared"
   systemctl list-unit-files cloudflared.service >/dev/null 2>&1 && systemctl is-enabled --quiet cloudflared 2>/dev/null &&
@@ -518,8 +723,12 @@ case "${1:-}" in
   daemon)    cmd_daemon ;;
   podman)    cmd_podman ;;
   wg-setup)  cmd_wg_setup ;;
-  wg-add)    cmd_wg_add "${2:-}" ;;
+  wg-add)    cmd_wg_add "${2:-}" "${3:-admin}" ;;
+  access-deps) cmd_access_deps ;;
+  access)    cmd_access ;;
+  access-confirm) cmd_access_confirm ;;
+  access-off) cmd_access_off ;;
   wg-remove) cmd_wg_remove "${2:-}" ;;
   wg-list)   cmd_wg_list ;;
-  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

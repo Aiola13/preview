@@ -51,7 +51,26 @@ PersistentKeepalive = 25
   - `ssh vps "qrencode -t ansiutf8 < wireguard-clients/telephone.conf"` pour le téléphone
 - Attends qu'il confirme la connexion, vérifie avec `sudo wg show` qu'un échange récent apparaît, puis propose de supprimer les `.conf` du VPS.
 
-**Ajout et retrait** : le script d'installation sait ajouter un appareil et en retirer un (téléphone perdu) sans couper les autres.
+**Ajout et retrait** : depuis la page Accès de l'interface, ou par le script d'installation (`wg-add <nom> [admin|invite]`, `wg-remove <nom>`), sans couper les autres appareils.
+
+**Accès : rôles et service root**
+
+- Deux rôles. Un **administrateur** joint tout le VPS par wg0. Un **invité** (un étudiant, par exemple) ne joint que le proxy (`10.77.0.1:80`), et seulement les previews qu'il a lancées lui-même : ni celles des autres, ni l'interface d'administration, ni SSH, ni un autre port. Il envoie ses projets par `git push`, jamais par SSH (étape 2b).
+- Le rôle se lit dans l'adresse : `.2` à `.127` pour les administrateurs, `.128` à `.254` pour les invités. WireGuard n'accepte d'un appareil que des paquets venant de son adresse : le proxy et le pare-feu se fient à l'IP de la connexion, jamais à un en-tête. Le rôle est fixé à la création (en changer : un nouvel accès).
+- Les appareils présents avant le service (`pc`, `telephone`) restent administrateurs.
+- Chaque accès : nom, rôle, dernière connexion, expiration (1, 7 ou 30 jours, ou jamais). Désactiver coupe l'appareil et garde sa clé (réactivable) ; révoquer l'efface ; expiré, il est coupé tout seul.
+- Le daemon reste sans root. Seul `preview-access`, un petit service root, modifie wg0, `wg0.conf` et le pare-feu de wg0. Il écoute sur `/run/preview-access/sock` (root et dev seulement, vérifié par le noyau), n'accepte que ses actions (lister, créer, renommer, désactiver, réactiver, révoquer, activer et confirmer le pare-feu) et valide chaque argument.
+- Il vérifie lui-même le mot de passe de chaque changement, contre son propre hash (`/etc/preview/access-password`, root seul, tapé au clavier à l'installation) : un agent lancé avec l'utilisateur dev ne peut pas créer d'accès. 5 échecs en 15 minutes bloquent les changements 15 minutes.
+- Les binaires lancés par systemd (`/usr/local/lib/preview/preview`, `/usr/local/sbin/preview-access`) appartiennent à root : dev ne peut pas remplacer le daemon pour lire le mot de passe tapé dans l'interface. La CLI de dev reste une copie dans `~/.local/bin`.
+- La paire de clés d'un nouvel accès est créée en mémoire. Le fichier `.conf` et son QR code s'affichent une seule fois ; la clé privée n'est écrite ni sur disque, ni dans un journal.
+
+**Pare-feu de wg0**
+
+- Une table nftables à part (`inet preview_access`), qui ne filtre que le trafic entrant par wg0 : SSH par l'IP publique, WireGuard lui-même et localhost n'y passent jamais.
+- Administrateurs : tout. Invités : `10.77.0.1`, TCP 80. Le reste est jeté.
+- Sans pare-feu actif, aucun invité n'est créé ni gardé dans wg0.
+- Posé à l'essai : un minuteur systemd, armé avant la pose et indépendant du service, retire la table et les invités au bout de 3 minutes sans confirmation. Confirmé (depuis la page Accès, par WireGuard, ce qui prouve que l'accès marche), il tient, redémarrages compris : `preview-access` démarre avant wg0.
+- Désactiver ou révoquer un accès le coupe tout de suite, connexions ouvertes et sessions de l'interface comprises.
 
 ## Deux modes d'adresses
 
@@ -89,6 +108,8 @@ Un seul binaire, `preview`, avec deux rôles :
 
 - `preview daemon` : service systemd, lancé par un utilisateur `dev` sans sudo.
 - `preview <commande>` : CLI qui parle au daemon par socket Unix.
+
+Et un second binaire, `preview-access` : le service root des accès WireGuard (voir « Accès : rôles et service root »).
 
 Le daemon est la source de vérité. Son état est stocké dans SQLite, avec un pilote sans cgo pour garder un binaire statique.
 
@@ -201,6 +222,7 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - Chaque clic donne un retour immédiat. Seule la suppression demande confirmation ; elle fait comme `preview down` et ne touche pas au worktree.
 - La copie marche en http. Les captures se chargent par l'API authentifiée, jamais par une URL publique.
 - Connexion gardée 30 jours sur l'appareil. Page « Sessions ouvertes » (menu) : navigateur, IP WireGuard, dernière activité, expiration ; déconnexion d'une session à distance, ou de toutes les autres. Une session déconnectée perd aussitôt ses flux en cours (journal en direct).
+- Page « Accès WireGuard » (menu) : appareils, rôle, état, adresse, dernière connexion, expiration ; créer, renommer, désactiver, réactiver, révoquer. Chaque changement demande le mot de passe d'accès, jamais gardé. L'appareil de la page ne peut pas se couper lui-même. État du pare-feu de wg0, avec son activation à l'essai et sa confirmation.
 - `tests/ui/ui.mjs` teste chaque état dans Chromium, ordinateur et mobile, avec une API simulée.
 - `tests/ui/session.mjs` sert l'interface derrière le vrai proxy, avec une preview hostile ouverte dans le même navigateur : fetch, formulaire, image, script, WebSocket vers l'API, tous refusés côté serveur, cookie jamais transmis à la preview ; la session survit à la fermeture du navigateur et au redémarrage du daemon.
 
@@ -270,6 +292,7 @@ Reste joignable : Internet, pour installer les dépendances et appeler des API p
   - Le proxy retire ce cookie de toute requête vers une preview.
   - Un cookie ne distingue pas les ports : si l'interface est servie par IP et port (`addressing: port`), pas de cookie. Elle demande alors son propre nom d'hôte, et chaque onglet se connecte par un jeton gardé en mémoire.
   - Le listener local (`127.0.0.1:<ui_port>`, pour la CLI et les tests) ne connaît pas l'IP de l'appareil : jeton seulement, cookie ignoré.
+- Un invité WireGuard ne joint ni l'interface, ni SSH, ni une preview qu'il n'a pas lancée (pare-feu de wg0 et proxy, voir « Accès »). Une session de l'interface tombe dès que l'accès qui tient son IP est désactivé, révoqué ou remplacé.
 - L'interface n'accepte aucune commande libre : seulement les actions prévues, sur des previews connues.
 - `output` ne peut pas désigner un fichier hors du worktree, y compris par lien symbolique.
 - Aucun secret de production sur ce VPS.
@@ -337,4 +360,10 @@ Arrête-toi à la fin de chaque étape et montre ce qui fonctionne.
 - [ ] La version partagée ne joint ni `10.77.0.1`, ni le VPS, ni les métadonnées du fournisseur.
 - [ ] Après un redémarrage du VPS, un partage non expiré revient avec un nouveau lien, signalé dans la CLI et l'interface.
 
+- [ ] Un invité, connecté par l'IP publique comme un téléphone, ne joint que ses propres previews : ni celle d'un autre, ni l'interface (même avec un en-tête `X-Forwarded-For`), ni SSH, ni un autre port. Un accès révoqué est coupé tout de suite, connexion ouverte comprise.
+- [ ] Sans confirmation, le pare-feu de wg0 et les invités sont retirés au bout de 3 minutes ; l'accès des administrateurs et SSH ne sont jamais coupés.
+- [ ] dev ne crée aucun accès sans le mot de passe, ne lit ni son hash ni l'état du service, et ne peut remplacer aucun binaire lancé par systemd. Aucune clé privée d'appareil n'est écrite.
+
 Test de bout en bout du partage, par le vrai lien Cloudflare : `tests/share/e2e.sh` (une dizaine de minutes).
+
+Accès : `tests/access/lab.sh` (vrai WireGuard, vrai pare-feu et vrai retour arrière, dans des espaces réseau isolés, sans toucher au VPS) et `tests/access/e2e.sh` (de vrais appareils par l'IP publique, à travers le vrai pare-feu et le vrai proxy).
