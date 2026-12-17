@@ -221,6 +221,14 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - Données : `PREVIEW_DATA_DIR` est un dossier vide, créé pour ce partage et effacé avec lui. La base de test s'y crée (SQLite, fichiers) ou se remplit au setup. Jamais la base de dev.
 - Variables : `share.env` et `share.env_file`, jamais `.env`, `.env.local`, `.env.development` ni le `env_file` de dev, même par lien symbolique. Elles passent par un fichier, jamais par la ligne de commande.
 
+**Passerelle.** Le tunnel n'atteint qu'elle : `preview gateway`, un process par partage, dans sa propre unité systemd (`RuntimeMaxSec` à l'expiration), qui écoute sur `127.0.0.1:<port>`.
+
+- Une seule cible, la version partagée sur `http://127.0.0.1:<port>`, fixée dans sa configuration : le `Host` demandé ne change rien. L'interface, l'API du daemon et les autres previews ne sont jamais joignables par ce chemin.
+- Mot de passe généré par défaut (`k7m4-x9qp-2hrt`, environ 59 bits), gardé en bcrypt. Page de connexion sans script, puis un cookie `__Host-` signé (HMAC, clé propre au partage), `Secure`, `HttpOnly`, valable jusqu'à l'expiration. Ce cookie est retiré avant de transmettre à l'application, qui ne peut pas le poser.
+- Essais limités : 5 ratés par IP en 15 minutes bloquent cette IP 15 minutes ; 50 ratés en une heure, toutes IP confondues, bloquent toute connexion. L'IP vient de `CF-Connecting-IP`, puisque seul cloudflared joint la passerelle.
+- Expiration vérifiée par la passerelle elle-même (410 « Lien expiré »), même après un redémarrage, puis systemd l'arrête.
+- Journal des visites (date, IP, page, connexions et refus) en JSON lines, dans le dossier du partage.
+
 **Isolement réseau.** Un conteneur sans root ne voit pas le `127.0.0.1` du VPS, mais il atteint ses autres adresses : `10.77.0.1` (le proxy, donc l'interface et toutes les previews), `169.254.1.2` (le VPS) et `169.254.42.42` (les métadonnées Scaleway). Et systemd n'applique pas `IPAddressDeny` aux unités d'un utilisateur. Sans toucher au pare-feu du VPS, `preview sandbox` fait le tri dans le réseau du conteneur, qui lui appartient :
 
 - les routes vers les adresses privées et locales (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `fc00::/7`…) deviennent injoignables, sauf le relais DNS ;

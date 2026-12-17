@@ -14,9 +14,11 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	"preview/internal/config"
 	"preview/internal/daemon"
 	"preview/internal/daemonconf"
+	"preview/internal/gateway"
 	"preview/internal/names"
 	"preview/internal/sandbox"
 )
@@ -155,6 +158,24 @@ func Main(args []string) int {
 		}
 		resp, err := call(name, req)
 		return c.show(name, resp, err)
+	case "gateway":
+		// Commande interne : la passerelle d'un partage, lancée par le daemon.
+		conf := c.fs.String("config", "", "fichier de configuration de la passerelle")
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		cfg, err := gateway.Load(*conf)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "preview gateway :", err)
+			return 1
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+		defer stop()
+		if err := gateway.Serve(ctx, cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "preview gateway :", err)
+			return 1
+		}
+		return 0
 	case "password":
 		stdin := c.fs.Bool("stdin", false, "lire le mot de passe sur l'entrée standard")
 		if err := c.fs.Parse(rest); err != nil {
