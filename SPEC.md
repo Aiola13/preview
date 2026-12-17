@@ -300,7 +300,8 @@ Le daemon fait chaque jour le nettoyage décrit ci-dessous. Par défaut, il le s
 4. Interface web.
 5. Script d'installation du VPS, relançable sans casse.
 6. `/preview`, bloc `AGENTS.md`, nettoyage automatique et arrêt des previews inactives.
-7. Plus tard, quand un domaine existe : mode `domain` avec Caddy.
+7. Partage public : tunnel, version figée isolée, passerelle à mot de passe, commandes, interface, test depuis Internet.
+8. Plus tard, quand un domaine existe : mode `domain` avec Caddy, et un tunnel nommé sur ce domaine à la place de Quick Tunnel.
 
 Arrête-toi à la fin de chaque étape et montre ce qui fonctionne.
 
@@ -319,3 +320,9 @@ Arrête-toi à la fin de chaque étape et montre ce qui fonctionne.
 - [ ] Une preview qui sature le CPU reste à sa limite, et des previews qui saturent toutes ensemble restent sous la limite commune : SSH, l'interface et une preview au repos répondent sans délai.
 - [ ] Un scan TCP externe de l'IP publique ne montre que SSH.
 - [ ] L'interface et les previews répondent avec WireGuard actif, et ne répondent plus une fois coupé.
+- [ ] Un partage, ouvert depuis Internet sans WireGuard : sans mot de passe, refus ; mauvais mot de passe, refus puis blocage après 5 essais ; avec le mot de passe, la version figée seulement. L'interface, l'API du daemon et les autres previews ne sont pas joignables par son lien, quel que soit le chemin ou l'en-tête.
+- [ ] Un partage expiré refuse l'accès, même daemon arrêté ou redémarré, puis le daemon l'efface (worktree, données, ports).
+- [ ] La version partagée ne joint ni `10.77.0.1`, ni le VPS, ni les métadonnées du fournisseur.
+- [ ] Après un redémarrage du VPS, un partage non expiré revient avec un nouveau lien, signalé dans la CLI et l'interface.
+
+Test de bout en bout du partage, par le vrai lien Cloudflare : `tests/share/e2e.sh` (une dizaine de minutes).
