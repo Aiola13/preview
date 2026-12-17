@@ -280,3 +280,50 @@ figure { margin: 0; }
 .p-note { margin: 0; color: var(--muted); font-size: .875rem; }
 .panel-acts { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
 .mono-url { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+
+/* ---- partage public ---- */
+.share-banner { border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line)); background: var(--accent-soft); border-radius: var(--r);
+  padding: 12px 16px; margin-bottom: 20px; }
+.sb-head { display: flex; align-items: center; gap: 10px; color: var(--accent-text); }
+.sb-head h2 { font-size: 1rem; color: var(--text); margin-right: auto; }
+.btn-stop { color: var(--bad); font-weight: 650; }
+.btn-stop:hover { background: var(--bad-soft); }
+.sb-list { list-style: none; margin: 6px 0 0; padding: 0; }
+.sb-item { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 8px 0; border-top: 1px solid color-mix(in srgb, var(--accent) 18%, var(--line)); }
+.sb-name { font-weight: 600; min-height: var(--tap); display: inline-flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.sb-name .project { color: var(--muted); font-weight: 500; }
+.sb-meta { font-size: .875rem; color: var(--muted); }
+.sb-warn, .share-warn { display: inline-flex; gap: 6px; align-items: center; color: var(--warn); font-weight: 600; font-size: .875rem; }
+.share-warn { background: var(--warn-soft); padding: 8px 10px; border-radius: 8px; margin: 0 0 10px; align-items: flex-start; }
+.share-warn .icon { margin-top: 1px; }
+.share-err { color: var(--bad); margin: 0; overflow-wrap: anywhere; }
+.share-panel h2 .status { margin-left: auto; }
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.pw-show { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.pw-show code { font-size: 1.0625rem; letter-spacing: .03em; background: var(--sunk); padding: 6px 10px; border-radius: 6px; user-select: all; }
+.share-kv { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: .875rem; }
+.visits { margin-top: 12px; font-size: .875rem; }
+.visits summary { cursor: pointer; min-height: var(--tap); display: flex; align-items: center; font-weight: 600; }
+.visits ul { list-style: none; margin: 0; padding: 0; }
+.visits li { display: grid; grid-template-columns: 7.5em 9em 1fr; gap: 8px; padding: 4px 0; border-top: 1px solid var(--line); }
+.visits .v-when { color: var(--muted); } .visits .v-what { overflow-wrap: anywhere; }
+@media (max-width: 520px) { .visits li { grid-template-columns: 1fr 1fr; } .visits .v-what { grid-column: 1 / -1; } }
+.badge { display: inline-flex; align-items: center; gap: 4px; font-size: .8125rem; font-weight: 600; color: var(--accent-text);
+  background: var(--accent-soft); border-radius: 999px; padding: 1px 8px; }
+fieldset.field { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
+fieldset.field legend { font-weight: 600; font-size: .9375rem; padding: 0; margin-bottom: 6px; }
+.seg { display: flex; flex-wrap: wrap; gap: 6px; }
+.seg-item { position: relative; }
+.seg-item input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.seg-item span { display: inline-flex; align-items: center; min-height: var(--tap); padding: 0 12px; border: 1px solid var(--line-strong);
+  border-radius: 8px; font-size: .9375rem; font-weight: 550; background: var(--surface); }
+.seg-item input:checked + span { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.seg-item input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
+.pw-row { display: flex; gap: 6px; align-items: center; }
+.pw-row .btn { flex: none; }
+.pw-row input { min-width: 0; }
+.pw-row input { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; letter-spacing: .03em; }
+.dialog-share { width: min(500px, calc(100vw - 24px)); }
+.dialog-share .field p { margin: 0; }
+.qr-share, .qr-inline.qr-share { display: grid; grid-template-columns: 128px 1fr; }
+.qr-share svg { width: 128px; height: 128px; background: #fff; padding: 6px; }

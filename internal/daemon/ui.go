@@ -111,6 +111,10 @@ func (u *ui) routes() http.Handler {
 	mux.HandleFunc("POST /api/previews/{id}/check", u.auth(u.check))
 	mux.HandleFunc("GET /api/previews/{id}/checks/{check}/{page}", u.auth(u.shot))
 	mux.HandleFunc("POST /api/previews/{id}/delete", u.auth(u.remove))
+	mux.HandleFunc("GET /api/shares", u.auth(u.shares))
+	mux.HandleFunc("POST /api/shares/stop-all", u.auth(u.stopAllShares))
+	mux.HandleFunc("POST /api/previews/{id}/share", u.auth(u.shareOne))
+	mux.HandleFunc("POST /api/previews/{id}/unshare", u.auth(u.unshareOne))
 	mux.HandleFunc("POST /api/previews/{id}/builds/{build}/{file}", u.auth(u.ticket))
 	mux.HandleFunc("GET /dl/{ticket}", u.download)
 	return u.guard(mux)
@@ -460,4 +464,61 @@ func (u *ui) remove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonOut(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ---- partages ----
+
+func (u *ui) shares(w http.ResponseWriter, r *http.Request) {
+	resp := u.d.shareStatus(r.Context(), api.Request{})
+	if !resp.OK {
+		jsonErr(w, http.StatusInternalServerError, resp.Error)
+		return
+	}
+	jsonOut(w, http.StatusOK, resp.Shares)
+}
+
+// shareOne ouvre le partage d'une preview connue. Seuls la durée et le mot
+// de passe viennent de la page ; le chemin vient de la base.
+func (u *ui) shareOne(w http.ResponseWriter, r *http.Request) {
+	p := u.preview(w, r)
+	if p == nil {
+		return
+	}
+	var body struct {
+		For      string `json:"for"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		jsonErr(w, http.StatusBadRequest, "requête invalide")
+		return
+	}
+	resp := u.d.share(r.Context(), api.Request{Path: p.Path, For: body.For, Password: body.Password, PathEnv: p.PathEnv})
+	if !resp.OK {
+		jsonErr(w, http.StatusBadRequest, resp.Error)
+		return
+	}
+	jsonOut(w, http.StatusOK, resp.Share)
+}
+
+func (u *ui) unshareOne(w http.ResponseWriter, r *http.Request) {
+	p := u.preview(w, r)
+	if p == nil {
+		return
+	}
+	resp := u.d.unshare(r.Context(), api.Request{Path: p.Path})
+	if !resp.OK {
+		jsonErr(w, http.StatusInternalServerError, resp.Error)
+		return
+	}
+	jsonOut(w, http.StatusOK, map[string]any{"ok": true, "removed": resp.Removed})
+}
+
+// stopAllShares : le bouton « Tout arrêter » du bandeau.
+func (u *ui) stopAllShares(w http.ResponseWriter, r *http.Request) {
+	resp := u.d.unshare(r.Context(), api.Request{All: true})
+	if !resp.OK {
+		jsonErr(w, http.StatusInternalServerError, resp.Error)
+		return
+	}
+	jsonOut(w, http.StatusOK, map[string]any{"ok": true, "removed": resp.Removed})
 }

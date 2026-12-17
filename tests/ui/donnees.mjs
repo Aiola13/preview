@@ -73,3 +73,17 @@ export const logs = [
   " ELIFECYCLE  Command failed with exit code 1.",
   "[preview] échec : le process s'est arrêté avec le code 1",
 ].join("\n") + "\n";
+
+// Partages publics fictifs (adresses IP de documentation, aucun vrai lien).
+const visit = (min, ip, event, path) => ({ at: ago(min), ip, event, path });
+export const shareOpen = { id: previews[0].id, project: "boutique", branch: "main", path: previews[0].path, state: "open",
+  url: "https://cadre-vallon-orge-pivot.trycloudflare.com", commit: "a41c9e2d7b10", created_at: ago(90),
+  until: new Date(now + (22 * 60 + 30) * 60000).toISOString(), pages: 14, refused: 2,
+  visits: [visit(4, "203.0.113.24", "page", "/panier"), visit(5, "203.0.113.24", "page", "/produits/bonnet-laine"),
+    visit(6, "203.0.113.24", "login", "/__preview/login"), visit(48, "198.51.100.7", "page", "/")] };
+export const sharePreparing = { id: previews[3].id, project: "site-asso", branch: "main", path: previews[3].path, state: "preparing",
+  step: "compilation de la version figée, et ouverture du tunnel", created_at: ago(1), until: new Date(now + 4 * 3600000).toISOString(), pages: 0, refused: 0 };
+export const shareChanged = { ...shareOpen, url: "https://ruisseau-maple-tonic-ferry.trycloudflare.com", url_changed: true, dirty: true };
+export const shareFailed = { id: previews[0].id, project: "boutique", branch: "main", path: previews[0].path, state: "failed",
+  error: "share.run lance un serveur de dev (vite --host) : donne la commande de production", created_at: ago(3),
+  until: new Date(now + 24 * 3600000).toISOString(), pages: 0, refused: 0 };

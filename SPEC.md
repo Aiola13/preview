@@ -238,6 +238,14 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - Après un redémarrage du VPS, un partage non expiré repart tout seul, sans recompiler, avec un nouveau lien Quick Tunnel : `url_changed` le signale, dans la CLI et l'interface.
 - La suppression d'une preview (`gc`, interface) coupe son partage. `preview gc` arrête les unités de partage orphelines.
 
+**Interface.**
+
+- Bouton « Partager » dans le détail d'une preview web : durée (1 h, 4 h, 24 h, 3 jours, 7 jours), mot de passe généré et modifiable. Un refus du daemon (pas de section `share`, serveur de dev) s'affiche dans le dialogue.
+- Panneau « Partage public » en tête du détail : étape en cours, puis lien à copier, QR code (visible aussi sur mobile, pour le montrer à quelqu'un), « Copier lien et mot de passe », expiration et temps restant, version partagée, pages vues, essais refusés, dernières visites, « Arrêter le partage ». Nouveau lien après un redémarrage du VPS : signalé.
+- Le mot de passe n'est connu que de l'onglet qui a créé le partage (en mémoire, comme le jeton) ; le daemon ne garde que son empreinte bcrypt.
+- Bandeau en haut de l'accueil et du détail tant qu'un partage est actif : temps restant, dernière visite et IP, refus, et « Tout arrêter », sans confirmation (un partage ne contient que des données de test).
+- Routes : `GET /api/shares`, `POST /api/previews/{id}/share`, `POST /api/previews/{id}/unshare`, `POST /api/shares/stop-all`, avec les mêmes règles que les autres actions (jeton, `Origin`, previews connues).
+
 **Isolement réseau.** Un conteneur sans root ne voit pas le `127.0.0.1` du VPS, mais il atteint ses autres adresses : `10.77.0.1` (le proxy, donc l'interface et toutes les previews), `169.254.1.2` (le VPS) et `169.254.42.42` (les métadonnées Scaleway). Et systemd n'applique pas `IPAddressDeny` aux unités d'un utilisateur. Sans toucher au pare-feu du VPS, `preview sandbox` fait le tri dans le réseau du conteneur, qui lui appartient :
 
 - les routes vers les adresses privées et locales (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `fc00::/7`…) deviennent injoignables, sauf le relais DNS ;

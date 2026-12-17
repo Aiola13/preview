@@ -9,7 +9,7 @@
 // Puis des parcours : Ctrl+K, menu au clavier, copie en http, confirmation de
 // suppression, recherche et pause du journal, focus gardé pendant les mises à jour.
 import { createRequire } from "node:module";
-import { previews, twenty, longBranch, logs } from "./donnees.mjs";
+import { previews, twenty, longBranch, logs, shareOpen, sharePreparing, shareChanged, shareFailed } from "./donnees.mjs";
 const require = createRequire(process.env.HOME + "/.local/share/preview/playwright/package.json");
 const { chromium } = require("playwright-core");
 const out = process.argv[2] || "/tmp/ui";
@@ -86,7 +86,17 @@ async function open(size, scheme, opts) {
       if (opts.fail) return route.fulfill({ status: 500, json: { error: "database is locked" } });
       return route.fulfill({ json: opts.list });
     }
-    let m = u.match(/^\/api\/previews\/([^/]+)\/checks\/[^/]+\/(\d)$/);
+    if (u === "/api/shares") return route.fulfill({ json: opts.shares ? opts.shares() : [] });
+    if (u === "/api/shares/stop-all") { await new Promise((r) => setTimeout(r, 300)); if (opts.onShare) opts.onShare("stop-all"); return route.fulfill({ json: { ok: true, removed: ["a", "b"] } }); }
+    let m = u.match(/^\/api\/previews\/([^/]+)\/(share|unshare)$/);
+    if (m) {
+      await new Promise((r) => setTimeout(r, 300));
+      const body = req.postDataJSON ? req.postDataJSON() : null;
+      const r = opts.onShare ? opts.onShare(m[2], m[1], body) : null;
+      if (r && r.error) return route.fulfill({ status: 400, json: { error: r.error } });
+      return route.fulfill({ json: r || { ok: true } });
+    }
+    m = u.match(/^\/api\/previews\/([^/]+)\/checks\/[^/]+\/(\d)$/);
     if (m) return route.fulfill({ body: m[2] === "0" ? shots.ordinateur : shots.mobile, contentType: "image/png" });
     m = u.match(/^\/api\/previews\/([^/]+)\/logs$/);
     if (m) return route.fulfill({ body: m[1].includes("stripe") ? logs : "=== up ===\n[preview] prêt : répond sur /\n12:00:01 [vite] hmr update /src/panier.ts\n", contentType: "text/plain" });
@@ -130,6 +140,11 @@ const scenes = [
   ["10-detail-en-ligne", { list, hash: "#/p/" + live }],
   ["11-detail-erreurs-page", { list, hash: "#/p/" + list[3].id }],
   ["12-branche-longue", { list: [longBranch, ...list], hash: "#/p/" + longBranch.id }],
+  ["13-partage-bandeau", { list, shares: () => [shareChanged, sharePreparing] }],
+  ["14-partage-ouvert", { list, hash: "#/p/" + live, shares: () => [shareOpen] }],
+  ["15-partage-preparation", { list, hash: "#/p/" + list[3].id, shares: () => [sharePreparing] }],
+  ["16-partage-echec", { list, hash: "#/p/" + live, shares: () => [shareFailed] }],
+  ["17-partage-dialogue", { list, hash: "#/p/" + live, act: async (page) => { await page.click("[data-k=share]"); await page.waitForTimeout(200); } }],
 ];
 for (const size of ["ordinateur", "mobile"]) for (const scheme of ["light", "dark"]) for (const [n, o] of scenes) await scene(n, size, scheme, o);
 
@@ -222,6 +237,75 @@ for (const size of ["ordinateur", "mobile"]) {
   ok((await page.textContent("[data-k=check]")).includes("Vérification…") && await page.isDisabled("[data-k=check]"), tag("bouton occupé pendant l'action"));
   await page.waitForTimeout(700);
   ok(await page.isVisible(".toast"), tag("toast après l'action"));
+  await ctx.close();
+}
+
+// ---- partage ----
+for (const size of ["ordinateur", "mobile"]) {
+  const tag = (s) => `${s} (${size})`;
+  let shares = [], posted = null, stopAll = 0, fail = null;
+  const onShare = (what, id, body) => {
+    if (what === "share") {
+      if (fail) return { error: fail };
+      posted = body;
+      const sh = { ...sharePreparing, id, project: "boutique", branch: "main" };
+      shares = [sh];
+      return { ...sh, password: body.password };
+    }
+    if (what === "unshare") { shares = []; return { ok: true, removed: [id] }; }
+    if (what === "stop-all") { stopAll++; shares = []; }
+    return null;
+  };
+  const { ctx, page } = await open(size, "light", { list, name: "partage", hash: "#/p/" + live, shares: () => shares, onShare });
+
+  // Refus côté daemon (pas de section share) : l'erreur reste dans le dialogue.
+  fail = "pas de section share dans preview.yml : un partage ne montre jamais le serveur de dev";
+  await page.click("[data-k=share]");
+  ok(await page.isVisible("dialog.dialog-share"), tag("Partager ouvre le dialogue"));
+  const pw = await page.inputValue("#sh-pw");
+  ok(/^[2-9a-hjkmnp-z]{4}-[2-9a-hjkmnp-z]{4}-[2-9a-hjkmnp-z]{4}$/.test(pw), tag("mot de passe généré : " + pw));
+  ok(await page.isChecked("input[name=sh-for][value='24h']"), tag("24 h par défaut"));
+  await page.click("dialog.dialog-share button[type=submit]");
+  await page.waitForTimeout(500);
+  ok(await page.isVisible("#sh-err") && (await page.textContent("#sh-err")).includes("section share"), tag("refus affiché dans le dialogue"));
+  ok(await page.isVisible("dialog.dialog-share"), tag("le dialogue reste ouvert après un refus"));
+
+  // Mot de passe trop court : refusé avant tout appel.
+  await page.fill("#sh-pw", "court");
+  posted = null; fail = null;
+  await page.click("dialog.dialog-share button[type=submit]");
+  ok((await page.textContent("#sh-err")).includes("8 caractères") && posted === null, tag("mot de passe trop court refusé"));
+
+  // Partage : durée choisie, mot de passe modifié, puis préparation affichée.
+  await page.fill("#sh-pw", "mon-mot-de-passe");
+  await page.click("label.seg-item:has-text('4 heures')");
+  await page.click("dialog.dialog-share button[type=submit]");
+  await page.waitForTimeout(600);
+  ok(posted && posted.for === "4h" && posted.password === "mon-mot-de-passe", tag("durée et mot de passe envoyés : " + JSON.stringify(posted)));
+  ok(!(await page.isVisible("dialog.dialog-share")), tag("dialogue fermé après le partage"));
+  ok((await page.textContent(".share-panel")).includes("Préparation"), tag("panneau en préparation"));
+  ok((await page.textContent(".share-panel .pw-show code")) === "mon-mot-de-passe", tag("mot de passe affiché pendant la préparation"));
+  ok(await page.isVisible(".share-banner"), tag("bandeau des partages"));
+
+  // Le lien arrive : copie, QR, temps restant, visites.
+  shares = [{ ...shareOpen }];
+  await page.waitForTimeout(3600);
+  ok((await page.textContent(".share-panel .url-row a")).includes("trycloudflare.com"), tag("lien affiché"));
+  ok(await page.isVisible(".share-panel .qr-inline svg"), tag("QR code du lien"));
+  ok((await page.textContent(".share-kv")).includes("encore 22 h"), tag("temps restant : " + await page.textContent(".share-kv")));
+  await page.click(".share-panel button:has-text('Copier lien et mot de passe')");
+  await page.waitForTimeout(150);
+  ok(await page.isVisible(".share-panel button:has-text('Copié')"), tag("copie du lien et du mot de passe"));
+  const banner = await page.textContent(".share-banner");
+  ok(banner.includes("1 partage public actif") && banner.includes("dernière visite") && banner.includes("203.0.113.24"), tag("bandeau : " + banner));
+  if (size === "mobile") await page.screenshot({ path: `${out}/p-partage-${size}.png`, fullPage: true });
+
+  // Tout arrêter : sans confirmation, le bandeau disparaît.
+  await page.click("[data-k=stop-all]");
+  await page.waitForTimeout(600);
+  ok(stopAll === 1 && !(await page.isVisible("dialog")), tag("Tout arrêter sans confirmation"));
+  ok(!(await page.isVisible(".share-banner")) && !(await page.isVisible(".share-panel")), tag("bandeau et panneau retirés"));
+  ok(await page.isVisible("[data-k=share]"), tag("bouton Partager de retour"));
   await ctx.close();
 }
 

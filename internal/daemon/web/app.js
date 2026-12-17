@@ -17,6 +17,8 @@
     log: null,         // journal suivi dans le détail
     loginMessage: null,
     openOff: false,
+    shares: [],        // partages publics en cours
+    sharePw: new Map(), // mots de passe créés dans cet onglet (le daemon ne les garde qu'en bcrypt)
   };
 
   // ---- outils ----
@@ -48,6 +50,22 @@
   const when = (s) => new Date(s).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const short = (u) => (u || "").replace(/^https?:\/\//, "");
   const plural = (n, w) => n + " " + w + (n > 1 ? "s" : "");
+  // Temps restant avant une échéance : « 23 h 10 », « 12 min ».
+  function left(s) {
+    const m = Math.floor((new Date(s).getTime() - Date.now()) / 60000);
+    if (m < 1) return "moins d'une minute";
+    if (m < 60) return m + " min";
+    if (m < 48 * 60) return Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0");
+    return Math.floor(m / 1440) + " j " + Math.floor((m % 1440) / 60) + " h";
+  }
+  // Mot de passe lisible, comme celui du daemon : k7m4-x9qp-2hrt (sans 0, o, 1, l ni i).
+  function genPassword() {
+    const a = "23456789abcdefghjkmnpqrstuvwxyz", out = [];
+    const r = new Uint32Array(12);
+    crypto.getRandomValues(r);
+    r.forEach((x, i) => { if (i && i % 4 === 0) out.push("-"); out.push(a[x % a.length]); });
+    return out.join("");
+  }
 
   const icons = {
     search: "M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15Zm5.3-2.2L21 21",
@@ -71,6 +89,7 @@
     x: "M6 6l12 12M18 6 6 18",
     logout: "M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 16l-4-4 4-4M6 12h10",
     eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
+    share: "M12 3v12M7.5 7.5 12 3l4.5 4.5M5 13v6a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-6",
   };
   function icon(name, size) {
     const ns = "http://www.w3.org/2000/svg";
@@ -281,6 +300,133 @@
       el("p", { class: "mono small", text: short(p.url) })), [{ label: "Fermer", cls: "btn btn-primary" }], "dialog-qr");
   }
 
+  // ---- partage public ----
+  const shareOf = (p) => S.shares.find((x) => x.id === p.id) || null;
+  const shareStates = { preparing: { text: "Préparation…", tone: "busy" }, open: { text: "En ligne", tone: "ok" }, failed: { text: "En échec", tone: "bad" } };
+  const shareStatus = (sh) => { const x = shareStates[sh.state] || { text: sh.state, tone: "busy" };
+    return el("span", { class: "status tone-" + x.tone }, el("i", { class: "dot", "aria-hidden": "true" }), x.text); };
+  const shareText = (sh, pw) => ["Lien : " + sh.url, pw ? "Mot de passe : " + pw : null,
+    "Valable jusqu'au " + when(sh.until) + "."].filter(Boolean).join("\n");
+  function upsertShare(sh) {
+    S.shares = S.shares.filter((x) => x.id !== sh.id).concat([sh]);
+  }
+  function shareDialog(p) {
+    if ($("dialog[open]")) return;
+    closeMenus();
+    const durs = [["1h", "1 heure"], ["4h", "4 heures"], ["24h", "24 heures"], ["72h", "3 jours"], ["168h", "7 jours"]];
+    const radios = el("div", { class: "seg" }, durs.map(([v, t]) => el("label", { class: "seg-item" },
+      el("input", { type: "radio", name: "sh-for", value: v, checked: v === "24h" }), el("span", { text: t }))));
+    const pw = el("input", { id: "sh-pw", type: "text", class: "mono", value: genPassword(), autocomplete: "off", spellcheck: "false",
+      autocapitalize: "none", minlength: "8", maxlength: "128", "aria-describedby": "sh-pw-help" });
+    const regen = el("button", { type: "button", class: "btn btn-quiet btn-icon", "aria-label": "Générer un autre mot de passe",
+      onclick: () => { pw.value = genPassword(); pw.focus(); } }, icon("reload", 18));
+    const err = el("p", { id: "sh-err", class: "form-error small", role: "alert", hidden: true });
+    const submit = el("button", { type: "submit", class: "btn btn-primary" }, icon("share", 18), el("span", { class: "label", text: "Partager" }));
+    let d;
+    const form = el("form", { class: "share-form", novalidate: true, onsubmit: async (e) => {
+      e.preventDefault();
+      const password = pw.value.trim();
+      if (password.length < 8) { err.hidden = false; err.textContent = "Le mot de passe doit faire au moins 8 caractères."; pw.focus(); return; }
+      err.hidden = true;
+      const dur = (radios.querySelector("input:checked") || {}).value || "24h";
+      let failed = null;
+      const sh = await busy(submit, "Ouverture…", async () => {
+        try { return await api("POST", enc(p) + "/share", { for: dur, password }); }
+        catch (x) { if (x.code === 401) throw x; failed = x.message; return null; }
+      });
+      if (!sh) { if (failed) { err.hidden = false; err.textContent = failed; } return; }
+      if (!sh.existing) S.sharePw.set(p.id, password);
+      upsertShare(sh);
+      d.close();
+      toast(sh.existing ? "Déjà partagée : voici le partage en cours" : "Partage en préparation : le lien s'affiche dès qu'il est prêt");
+    } },
+      el("h2", { id: "dlg-title", text: "Partager " + p.branch }),
+      el("p", { class: "muted", text: "Ouvre la version figée du dernier commit (section share de preview.yml) sur une adresse publique Cloudflare, derrière un mot de passe. Le serveur de dev, l'interface et les autres previews restent privés." }),
+      el("fieldset", { class: "field" }, el("legend", { text: "Durée" }), radios),
+      el("div", { class: "field" }, el("label", { for: "sh-pw", text: "Mot de passe" }),
+        el("div", { class: "pw-row" }, pw, regen),
+        el("p", { id: "sh-pw-help", class: "small muted", text: "Généré pour toi, modifiable. Il ne s'affiche que dans cet onglet : note-le ou copie-le avec le lien." })),
+      el("p", { class: "small muted", text: "Cloudflare voit le trafic du partage : uniquement des données de test." }),
+      err,
+      el("div", { class: "dialog-actions" }, el("button", { type: "button", class: "btn btn-quiet", onclick: () => d.close() }, "Annuler"), submit));
+    d = el("dialog", { class: "dialog dialog-share", "aria-labelledby": "dlg-title" }, form);
+    d.addEventListener("close", () => { d.remove(); render(true); const b = $("[data-k=share]"); if (b) b.focus(); });
+    document.body.append(d);
+    d.showModal();
+    pw.focus(); pw.select();
+  }
+  function doUnshare(p, btn) {
+    return run(btn, "Arrêt du partage…", async () => {
+      await api("POST", enc(p) + "/unshare");
+      S.shares = S.shares.filter((x) => x.id !== p.id);
+      S.sharePw.delete(p.id);
+      toast("Partage arrêté : le lien ne marche plus");
+      render(true);
+    });
+  }
+  // « Tout arrêter » : sans confirmation, un partage ne contient que des données de test.
+  function doStopAll(btn) {
+    return run(btn, "Arrêt…", async () => {
+      const r = await api("POST", "/api/shares/stop-all");
+      S.shares = []; S.sharePw.clear();
+      toast(r.removed && r.removed.length > 1 ? plural(r.removed.length, "partage") + " arrêtés" : "Partage arrêté");
+      render(true);
+    });
+  }
+  function visitLine(v) {
+    return el("li", {}, el("span", { class: "v-when", text: ago(v.at) }), el("span", { class: "mono", text: v.ip }),
+      el("span", { class: "v-what", text: v.event === "login" ? "connexion" : v.path }));
+  }
+  function shareBanner() {
+    const list = S.shares;
+    if (!list.length) return null;
+    const stop = button("btn-quiet btn-stop", "stop", "Tout arrêter", () => doStopAll(stop), { "data-k": "stop-all" });
+    return el("section", { class: "share-banner", "aria-labelledby": "sb-h" },
+      el("div", { class: "sb-head" }, icon("share", 20),
+        el("h2", { id: "sb-h", text: list.length > 1 ? list.length + " partages publics actifs" : "1 partage public actif" }), stop),
+      el("ul", { class: "sb-list" }, list.map((sh) => {
+        const last = (sh.visits || [])[0];
+        return el("li", { class: "sb-item" },
+          el("a", { href: "#/p/" + sh.id, class: "sb-name", "data-k": "sb-" + sh.id }, el("span", { class: "project", text: sh.project || sh.id }), el("span", { text: sh.branch || "" })),
+          shareStatus(sh),
+          el("span", { class: "sb-meta", text: [
+            sh.state === "failed" ? null : "encore " + left(sh.until),
+            sh.state === "open" ? (last ? "dernière visite " + ago(last.at) + " (" + last.ip + ")" : "aucune visite") : null,
+            sh.refused ? sh.refused + (sh.refused > 1 ? " essais refusés" : " essai refusé") : null].filter(Boolean).join(" · ") }),
+          sh.url_changed ? el("span", { class: "sb-warn" }, icon("alert", 16), "Nouveau lien") : null);
+      })));
+  }
+  function sharePanel(p, sh) {
+    const pw = S.sharePw.get(p.id);
+    const kids = [el("h2", { id: "h-share" }, "Partage public", shareStatus(sh))];
+    if (sh.state === "preparing") {
+      kids.push(el("p", { class: "p-note", text: (sh.step ? sh.step.charAt(0).toUpperCase() + sh.step.slice(1) + "… " : "") +
+        "Le lien s'affiche ici dès que Cloudflare l'a publié, en général en moins de 2 minutes." }));
+      if (pw) kids.push(el("div", { class: "pw-show" }, el("span", { class: "muted small", text: "Mot de passe" }), el("code", { text: pw }), copyButton(pw, "Copier")));
+    } else if (sh.state === "failed") {
+      kids.push(el("p", { class: "share-err", text: sh.error || "Le partage n'a pas pu s'ouvrir." }));
+      const again = button("", "reload", "Réessayer", () => shareDialog(p), { "data-k": "share" });
+      kids.push(el("div", { class: "panel-acts" }, again));
+    } else {
+      if (sh.url_changed) kids.push(el("p", { class: "share-warn" }, icon("alert", 18), "Nouveau lien après un redémarrage du VPS : l'ancien ne marche plus, renvoie celui-ci."));
+      kids.push(el("div", { class: "url-row" }, el("a", { href: sh.url, target: "_blank", rel: "noopener noreferrer", class: "mono-url small", text: short(sh.url) }),
+        el("div", { class: "btn-row" }, copyButton(sh.url, "Copier le lien"), pw ? copyButton(() => shareText(sh, pw), "Copier lien et mot de passe") : null)));
+      kids.push(pw ? el("div", { class: "pw-show" }, el("span", { class: "muted small", text: "Mot de passe" }), el("code", { text: pw }), copyButton(pw, "Copier"))
+        : el("p", { class: "small muted", text: "Mot de passe : affiché seulement dans l'onglet qui a créé le partage. Pour en changer, arrête puis partage à nouveau." }));
+      if (window.QR) kids.push(el("div", { class: "qr-inline qr-share" }, QR.svg(sh.url), el("p", { text: "À scanner pour l'ouvrir sur un téléphone, même sans WireGuard." })));
+    }
+    kids.push(el("dl", { class: "kv share-kv" }, ...[
+      sh.state === "failed" ? null : ["Expire", when(sh.until) + " · encore " + left(sh.until)],
+      sh.commit ? ["Version", "commit " + sh.commit.slice(0, 10) + (sh.dirty ? " (modifications non commitées non partagées)" : "")] : null,
+      sh.state === "open" ? ["Visites", plural(sh.pages || 0, "page vue").replace("page vues", "pages vues") + (sh.refused ? " · " + plural(sh.refused, "essai refusé").replace("essai refusés", "essais refusés") : "")] : null,
+    ].filter(Boolean).flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])));
+    if ((sh.visits || []).length) kids.push(el("details", { class: "visits" }, el("summary", { "data-k": "visits" }, "Dernières visites"),
+      el("ul", {}, sh.visits.slice(0, 10).map(visitLine))));
+    const stop = button("", "stop", "Arrêter le partage", () => doUnshare(p, stop), { "data-k": "unshare" });
+    kids.push(el("div", { class: "panel-acts" }, stop));
+    return el("section", { class: "panel share-panel", "aria-labelledby": "h-share" }, kids);
+  }
+
   // ---- recherche Ctrl+K ----
   const order = ["todo", "live", "off"];
   function palette() {
@@ -425,7 +571,8 @@
       el("div", { class: "row-body" },
         el("a", { class: "row-title", href: "#/p/" + p.id, title: p.branch, "data-k": "row-" + p.id },
           el("span", { class: "project", text: p.project }), el("span", { class: "branch", text: p.branch })),
-        el("div", { class: "meta" }, status(p), el("span", { text: ago(p.last_activity) }))),
+        el("div", { class: "meta" }, status(p), el("span", { text: ago(p.last_activity) }),
+          shareOf(p) ? el("span", { class: "badge" }, icon("share", 14), "Partagée") : null)),
       el("div", { class: "row-act" }, primaryAction(p)));
   }
   function groups(list) {
@@ -698,9 +845,12 @@
       el("div", {},
         el("h1", { tabindex: "-1", text: p.branch, "data-k": "title" }),
         el("div", { class: "d-sub" }, el("span", { text: p.project }), status(p), el("span", { text: ago(p.last_activity) }))),
-      el("div", { class: "d-acts" }, detailPrimary(p), menu("Autres actions", actions, "menu-detail")));
+      el("div", { class: "d-acts" }, detailPrimary(p),
+        p.type === "web" && !shareOf(p) ? button("", "share", "Partager", () => shareDialog(p), { "data-k": "share" }) : null,
+        menu("Autres actions", actions, "menu-detail")));
 
     const side = [];
+    const sh = shareOf(p);
     if (p.url) {
       side.push(el("section", { class: "panel", "aria-labelledby": "h-url" }, el("h2", { id: "h-url", text: "Adresse" }),
         el("div", { class: "url-row" }, el("a", { href: p.url, target: "_blank", rel: "noopener noreferrer", class: "mono-url small", text: short(p.url) }),
@@ -727,6 +877,7 @@
         ["Worktree", p.path], ["Unité", p.unit]].filter(Boolean).flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })]))));
 
     const mainCol = [];
+    if (sh) mainCol.push(sharePanel(p, sh));
     if (p.type === "artifact") mainCol.push(buildsPanel(p));
     mainCol.push(el("section", { class: "panel", id: "journal", "aria-labelledby": "h-log" }, el("h2", { id: "h-log", text: "Journal" }), logView(p)));
     return [el("a", { class: "back", href: "#", "data-k": "back" }, icon("back", 18), "Previews"),
@@ -755,7 +906,7 @@
     if (!force && ($(".menu:not([hidden])") || $("dialog[open]"))) return;
     const p = S.current && S.list ? S.list.find((x) => x.id === S.current) : null;
     const view = !S.token ? "login" : S.offline ? "offline" : S.loadError && !S.current ? "failed" : !S.list ? "loading" : S.current ? "detail" : "home";
-    const key = JSON.stringify([view, S.current, view === "login" ? S.loginMessage : S.list, S.loadError,
+    const key = JSON.stringify([view, S.current, view === "login" ? S.loginMessage : S.list, S.loadError, S.shares, S.sharePw.size,
       p && p.state === "failed" ? usefulError(p) : null, Math.floor(Date.now() / 30000)]);
     if (!force && key === S.key) return;
     S.key = key;
@@ -765,7 +916,8 @@
       : view === "loading" ? loading() : view === "detail" ? detail(p) : home();
     const logBox = S.log && S.log.view ? $(".log", S.log.view.node) : null;
     const top = logBox ? logBox.scrollTop : 0;
-    $("#main").replaceChildren(...content.filter(Boolean));
+    const banner = view === "home" || view === "detail" ? shareBanner() : null;
+    $("#main").replaceChildren(...[banner, ...content].filter(Boolean));
     if (logBox) logBox.scrollTop = top;
     if (active) { const n = $("[data-k='" + CSS.escape(active) + "']"); if (n && n !== document.activeElement) n.focus({ preventScroll: true }); }
     const todo = S.list ? S.list.filter((x) => group(x) === "todo").length : 0;
@@ -775,8 +927,12 @@
   async function refresh() {
     if (!S.token) return;
     try {
-      const list = await api("GET", "/api/previews");
+      const [list, shares] = await Promise.all([api("GET", "/api/previews"), api("GET", "/api/shares").catch((e) => { if (e.code === 401 || e.code === 0) throw e; return null; })]);
       S.list = list; S.loadError = null; S.offline = false;
+      if (shares) {
+        S.shares = shares;
+        for (const id of S.sharePw.keys()) if (!shares.some((x) => x.id === id)) S.sharePw.delete(id);
+      }
       // Libère les captures qui ne servent plus.
       const keep = new Set(list.filter((p) => p.last_check).map((p) => p.id + "/" + p.last_check.id));
       for (const [k, v] of blobs) {
@@ -794,7 +950,7 @@
   }
   function logout(message) {
     if (S.token) { const t = S.token; fetch("/api/logout", { method: "POST", headers: { Authorization: "Bearer " + t } }).catch(() => {}); }
-    S.token = null; S.list = null; S.loadError = null; S.offline = false;
+    S.token = null; S.list = null; S.loadError = null; S.offline = false; S.shares = []; S.sharePw.clear();
     stopLogs();
     clearTimeout(S.timer);
     for (const v of blobs.values()) if (typeof v === "string") URL.revokeObjectURL(v);
