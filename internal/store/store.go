@@ -61,6 +61,21 @@ CREATE TABLE IF NOT EXISTS builds (
   error       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS builds_path ON builds(path, started_at);
+CREATE TABLE IF NOT EXISTS shares (
+  label       TEXT PRIMARY KEY,
+  path        TEXT NOT NULL,
+  state       TEXT NOT NULL,
+  step        TEXT NOT NULL DEFAULT '',
+  url         TEXT NOT NULL DEFAULT '',
+  commit_id   TEXT NOT NULL DEFAULT '',
+  dirty       INTEGER NOT NULL DEFAULT 0,
+  app_port    INTEGER NOT NULL UNIQUE,
+  gw_port     INTEGER NOT NULL UNIQUE,
+  created_at  INTEGER NOT NULL,
+  until       INTEGER NOT NULL,
+  url_changed INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS images (
   name      TEXT PRIMARY KEY,
   last_used INTEGER NOT NULL
@@ -162,7 +177,8 @@ func (s *Store) LabelTaken(label, exceptPath string) (bool, error) {
 
 // PortsUsed renvoie les ports réservés.
 func (s *Store) PortsUsed() (map[int]bool, error) {
-	rows, err := s.db.Query(`SELECT port FROM previews WHERE port <> 0`)
+	rows, err := s.db.Query(`SELECT port FROM previews WHERE port <> 0
+UNION SELECT app_port FROM shares UNION SELECT gw_port FROM shares`)
 	if err != nil {
 		return nil, err
 	}
@@ -271,5 +287,76 @@ func (s *Store) ImagesUsed() (map[string]time.Time, error) {
 
 func (s *Store) ForgetImage(name string) error {
 	_, err := s.db.Exec(`DELETE FROM images WHERE name = ?`, name)
+	return err
+}
+
+// Share : le partage public d'une preview (un au plus par preview).
+type Share struct {
+	Label      string // celui de la preview
+	Path       string
+	State      string // preparing, open, failed
+	Step       string // étape en cours, pour l'affichage
+	URL        string
+	Commit     string
+	Dirty      bool
+	AppPort    int // version partagée, sur 127.0.0.1
+	GwPort     int // passerelle, sur 127.0.0.1
+	CreatedAt  time.Time
+	Until      time.Time
+	URLChanged bool // nouveau lien après un redémarrage du VPS
+	LastError  string
+}
+
+const shareCols = `label, path, state, step, url, commit_id, dirty, app_port, gw_port, created_at, until, url_changed, last_error`
+
+func scanShare(row interface{ Scan(...any) error }) (*Share, error) {
+	var sh Share
+	var c, u int64
+	err := row.Scan(&sh.Label, &sh.Path, &sh.State, &sh.Step, &sh.URL, &sh.Commit, &sh.Dirty, &sh.AppPort, &sh.GwPort, &c, &u, &sh.URLChanged, &sh.LastError)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	sh.CreatedAt, sh.Until = time.Unix(c, 0), time.Unix(u, 0)
+	return &sh, nil
+}
+
+func (s *Store) GetShare(label string) (*Share, error) {
+	return scanShare(s.db.QueryRow(`SELECT `+shareCols+` FROM shares WHERE label = ?`, label))
+}
+
+func (s *Store) Shares() ([]*Share, error) {
+	rows, err := s.db.Query(`SELECT ` + shareCols + ` FROM shares ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Share
+	for rows.Next() {
+		sh, err := scanShare(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sh)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveShare(sh *Share) error {
+	if sh.CreatedAt.IsZero() {
+		sh.CreatedAt = time.Now()
+	}
+	_, err := s.db.Exec(`INSERT INTO shares (`+shareCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(label) DO UPDATE SET state=excluded.state, step=excluded.step, url=excluded.url, commit_id=excluded.commit_id,
+  dirty=excluded.dirty, until=excluded.until, url_changed=excluded.url_changed, last_error=excluded.last_error`,
+		sh.Label, sh.Path, sh.State, sh.Step, sh.URL, sh.Commit, sh.Dirty, sh.AppPort, sh.GwPort,
+		sh.CreatedAt.Unix(), sh.Until.Unix(), sh.URLChanged, sh.LastError)
+	return err
+}
+
+func (s *Store) DeleteShare(label string) error {
+	_, err := s.db.Exec(`DELETE FROM shares WHERE label = ?`, label)
 	return err
 }

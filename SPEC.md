@@ -169,7 +169,8 @@ Variables fournies au partage : `PORT` (8080, dans le conteneur), `PREVIEW_ID` (
 | `preview gc` | Nettoie les previews dont le worktree a disparu |
 | `preview check [--path /x]` | Ouvre la preview web dans Chromium (ordinateur et mobile) : deux captures, erreurs console et réseau |
 | `preview clean [--apply]` | Liste les vieux builds, images, caches et worktrees fusionnés à supprimer ; ne supprime qu'avec `--apply` |
-| `preview share [--for 24h]` / `preview unshare` | Partage public, figé, avec mot de passe et expiration (en cours d'écriture) |
+| `preview share [--for 24h] [--password x]` | Partage public de la version figée : affiche le mot de passe (une seule fois), attend le lien, puis l'affiche. Déjà partagé : montre le partage en cours. `--status` montre sans rien ouvrir |
+| `preview unshare [--all]` | Coupe le partage (ou tous) et efface version figée, données de test et journaux |
 
 Règles communes :
 
@@ -210,7 +211,7 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - Le tunnel ne vise qu'une adresse `http://127.0.0.1:<port>` : la passerelle du partage, jamais l'interface, le daemon ou une autre preview.
 - Chaque tunnel tourne dans sa propre unité systemd, dans `preview.slice`, avec `RuntimeMaxSec` : systemd le coupe à l'expiration même si le daemon est arrêté.
 - cloudflared vient du dépôt apt de Cloudflare (clé vérifiée par son empreinte), sans service global ni mise à jour automatique.
-- Cloudflare met de une à plusieurs minutes à publier un nouveau nom, et parfois ne le publie pas. Le lien n'est donné qu'une fois joignable, vérifié par une IP de Cloudflare sans DNS : demandé trop tôt, un DNS garderait en cache « nom inconnu ». Sans publication en 4 minutes, le tunnel est fermé et un autre ouvert, avec une nouvelle adresse, jusqu'à trois fois. En attendant, le partage est « en préparation ». Quick Tunnel n'a pas de garantie de disponibilité, et son adresse change à chaque lancement.
+- Cloudflare met de quelques secondes à plusieurs minutes à publier un nouveau nom, et parfois ne le publie pas. Le lien n'est donné qu'une fois joignable trois fois de suite, vérifié par une IP de Cloudflare sans DNS : demandé trop tôt, un DNS garderait en cache « nom inconnu ». Sans publication en 4 minutes, le tunnel est fermé et un autre ouvert, avec une nouvelle adresse, jusqu'à trois fois. En attendant, le partage est « en préparation ». Quick Tunnel n'a pas de garantie de disponibilité, et son adresse change à chaque lancement.
 - Cloudflare chiffre jusqu'à ses serveurs puis déchiffre : il voit le trafic des partages.
 
 **Version figée.** Un partage ne montre jamais le worktree en cours d'édition ni le serveur de dev.
@@ -228,6 +229,14 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - Essais limités : 5 ratés par IP en 15 minutes bloquent cette IP 15 minutes ; 50 ratés en une heure, toutes IP confondues, bloquent toute connexion. L'IP vient de `CF-Connecting-IP`, puisque seul cloudflared joint la passerelle.
 - Expiration vérifiée par la passerelle elle-même (410 « Lien expiré »), même après un redémarrage, puis systemd l'arrête.
 - Journal des visites (date, IP, page, connexions et refus) en JSON lines, dans le dossier du partage.
+
+**Cycle de vie.**
+
+- Un partage par preview. Durée par défaut 24 h, de 5 minutes à 7 jours. Le mot de passe s'affiche une seule fois : pour en changer, `preview unshare` puis `preview share`.
+- La compilation et l'ouverture du tunnel avancent en même temps ; l'application démarre ensuite, avec son adresse publique dans `PREVIEW_URL`.
+- Expiration tenue trois fois : `RuntimeMaxSec` sur l'application, la passerelle et le tunnel (même daemon arrêté) ; la passerelle refuse elle-même l'accès ; le daemon efface le partage expiré (chaque minute, et à son démarrage).
+- Après un redémarrage du VPS, un partage non expiré repart tout seul, sans recompiler, avec un nouveau lien Quick Tunnel : `url_changed` le signale, dans la CLI et l'interface.
+- La suppression d'une preview (`gc`, interface) coupe son partage. `preview gc` arrête les unités de partage orphelines.
 
 **Isolement réseau.** Un conteneur sans root ne voit pas le `127.0.0.1` du VPS, mais il atteint ses autres adresses : `10.77.0.1` (le proxy, donc l'interface et toutes les previews), `169.254.1.2` (le VPS) et `169.254.42.42` (les métadonnées Scaleway). Et systemd n'applique pas `IPAddressDeny` aux unités d'un utilisateur. Sans toucher au pare-feu du VPS, `preview sandbox` fait le tri dans le réseau du conteneur, qui lui appartient :
 

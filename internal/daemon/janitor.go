@@ -25,6 +25,7 @@ func (d *Daemon) janitor(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		d.expireShares(ctx)
 		d.collectGone(ctx)
 		d.stopIdle(ctx)
 		d.sampleCPU(ctx)

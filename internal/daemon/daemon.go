@@ -60,6 +60,8 @@ type Daemon struct {
 	conf      *daemonconf.Config
 	checksDir string     // captures de preview check
 	cleanMu   sync.Mutex // un nettoyage à la fois
+
+	sh *shares // partages publics, nil si indisponible
 }
 
 const uiLabel = "dev"
@@ -99,6 +101,9 @@ func Run() error {
 		px.Start(ctx)
 		d.pub = px
 	}
+	if err := d.initShares(stateDir); err != nil {
+		log.Printf("partage indisponible : %v", err)
+	}
 	if err := d.setupSlice(ctx, dc); err != nil {
 		return fmt.Errorf("limites communes (%s) : %w", previewSlice, err)
 	}
@@ -127,6 +132,7 @@ func Run() error {
 	log.Printf("preview daemon : socket %s, état %s, mode %s", sock, stateDir, d.pub.Mode())
 
 	d.restore(ctx)
+	d.restoreShares(ctx)
 
 	srv := &http.Server{Handler: d.routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -409,6 +415,7 @@ func (d *Daemon) waitHealthy(ctx context.Context, p *store.Preview, cfg *config.
 
 // remove arrête tout ce qui concerne la preview et libère son port et sa route.
 func (d *Daemon) remove(ctx context.Context, p *store.Preview) error {
+	d.unshareLabel(ctx, p.Label)
 	d.run.Stop(ctx, runUnit(p))
 	d.run.Stop(ctx, setupUnit(p))
 	d.run.Stop(ctx, buildUnit(p))
@@ -534,6 +541,9 @@ func (d *Daemon) routes() http.Handler {
 	mux.HandleFunc("POST /gc", d.handle(d.gc))
 	mux.HandleFunc("POST /clean", d.handle(d.clean))
 	mux.HandleFunc("POST /check", d.handle(d.check))
+	mux.HandleFunc("POST /share", d.handle(d.share))
+	mux.HandleFunc("POST /unshare", d.handle(d.unshare))
+	mux.HandleFunc("POST /shares", d.handle(d.shareStatus))
 	mux.HandleFunc("GET /logs", d.logs)
 	return mux
 }
@@ -696,7 +706,14 @@ func (d *Daemon) gc(ctx context.Context, _ api.Request) api.Response {
 		}
 		known[runUnit(p)], known[setupUnit(p)], known[buildUnit(p)] = true, true, true
 	}
-	for _, prefix := range []string{runPrefix, setupPrefix, buildPrefix} {
+	if shares, err := d.store.Shares(); err == nil {
+		for _, sh := range shares {
+			app := d.shareApp(sh.Label)
+			known[app.RunUnit()], known[app.BuildUnit()], known[gatewayUnit(sh.Label)] = true, true, true
+			known["preview_tunnel-"+sh.Label+".service"] = true
+		}
+	}
+	for _, prefix := range []string{runPrefix, setupPrefix, buildPrefix, "preview_share-", "preview_sharebuild-", gatewayPrefix, "preview_tunnel-"} {
 		units, err := d.run.List(ctx, prefix)
 		if err != nil {
 			return errResp(err)

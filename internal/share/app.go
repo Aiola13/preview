@@ -74,47 +74,48 @@ type Version struct {
 }
 
 // Prepare crée le worktree figé au dernier commit de repo, un dossier de
-// données vide, le fichier d'environnement du partage, puis lance setup et
-// build. Tout ce qui existait dans Dir est remplacé.
-func (a *App) Prepare(ctx context.Context, repo string, cfg *config.Config, public string) (*Version, error) {
-	sh := cfg.Share
-	if sh == nil {
-		return nil, errors.New("pas de section share dans preview.yml : un partage ne lance jamais le serveur de dev (voir `preview share --help`)")
-	}
-	a.Units.Stop(ctx, a.RunUnit())
-	a.Units.Stop(ctx, a.BuildUnit())
+// données vide, puis lance setup et build. La configuration est celle du
+// commit figé, pas celle du worktree en cours. Tout ce qui existait dans Dir
+// est remplacé.
+func (a *App) Prepare(ctx context.Context, repo string) (*Version, *config.Config, error) {
+	a.Stop(ctx)
 	if err := os.MkdirAll(a.Dir, 0o700); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	_ = os.Remove(a.LogPath())
 	a.Logf("=== partage %s, %s ===", a.Label, time.Now().Format("2006-01-02 15:04:05"))
 
 	v, err := head(repo)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if v.Dirty {
 		a.Logf("attention : les modifications non commitées ne sont pas partagées")
 	}
 	if err := a.removeWorktree(repo); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "add", "--detach", "--lock", "--reason", "preview share : version figée", "--quiet", a.src(), v.Commit).CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("worktree du partage : %v : %s", err, strings.TrimSpace(string(out)))
+		return nil, nil, fmt.Errorf("worktree du partage : %v : %s", err, strings.TrimSpace(string(out)))
 	}
 	a.Logf("version figée : commit %s, dans %s", v.Short, a.src())
+	cfg, err := a.Config()
+	if err != nil {
+		return v, nil, err
+	}
 	for _, d := range []string{a.data(), a.home()} {
 		if err := os.RemoveAll(d); err != nil {
-			return nil, err
+			return v, nil, err
 		}
 		if err := os.Mkdir(d, 0o700); err != nil {
-			return nil, err
+			return v, nil, err
 		}
 	}
-	if err := a.writeEnv(repo, cfg, public); err != nil {
-		return nil, err
+	if err := a.writeEnv(repo, cfg, ""); err != nil {
+		return v, nil, err
 	}
 
+	sh := cfg.Share
 	var steps []string
 	for _, s := range []string{sh.Setup, sh.Build} {
 		if s = strings.TrimSpace(s); s != "" {
@@ -132,19 +133,42 @@ func (a *App) Prepare(ctx context.Context, repo string, cfg *config.Config, publ
 		Memory: sh.Memory, CPU: sh.CPU, Slice: a.Slice, LogPath: a.LogPath(), Timeout: sh.Timeout.Duration,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("build du partage : %v", err)
+		return v, nil, fmt.Errorf("build du partage : %v", err)
 	}
-	return v, nil
+	return v, cfg, nil
+}
+
+// Config lit preview.yml dans la version figée.
+func (a *App) Config() (*config.Config, error) {
+	cfg, err := config.Load(a.src())
+	if err != nil {
+		return nil, fmt.Errorf("version figée : %w", err)
+	}
+	if cfg.Share == nil {
+		return nil, errors.New("la section share de preview.yml n'est pas dans le dernier commit : commite-la puis relance `preview share`")
+	}
+	return cfg, nil
+}
+
+// Ready dit si la version figée existe encore (après un redémarrage du VPS).
+func (a *App) Ready() bool {
+	st, err := os.Stat(filepath.Join(a.src(), config.FileName))
+	return err == nil && st.Mode().IsRegular()
 }
 
 // Start lance la version figée, publiée sur 127.0.0.1:port seulement, et
 // attend qu'elle réponde sur share.health. until : systemd l'arrête à cette
 // heure, même sans le daemon.
-func (a *App) Start(ctx context.Context, cfg *config.Config, port int, until time.Time) error {
+func (a *App) Start(ctx context.Context, repo string, cfg *config.Config, port int, until time.Time, public string) error {
 	sh := cfg.Share
 	left := time.Until(until)
 	if left <= 0 {
 		return errors.New("partage expiré")
+	}
+	a.stopRun(ctx)
+	// Les variables sont réécrites : PREVIEW_URL change à chaque tunnel.
+	if err := a.writeEnv(repo, cfg, public); err != nil {
+		return err
 	}
 	a.Logf("lancement : %s, sur 127.0.0.1:%d", sh.Run, port)
 	err := a.Units.Start(ctx, runner.Spec{
@@ -171,17 +195,24 @@ func (a *App) Alive(ctx context.Context) bool {
 
 // Stop arrête la version partagée, sans rien effacer.
 func (a *App) Stop(ctx context.Context) {
-	a.Units.Stop(ctx, a.RunUnit())
+	a.stopRun(ctx)
 	a.Units.Stop(ctx, a.BuildUnit())
-	// Les processus meurent avec l'unité, mais Podman garde une fiche
-	// « en cours » : le premier rm la marque arrêtée, le second la retire.
-	for _, name := range []string{"preview-share-" + a.Label, "preview-sharebuild-" + a.Label} {
-		for i := 0; i < 2; i++ {
-			cmd := exec.Command("podman", "rm", "--force", "--ignore", "--time", "0", name)
-			cmd.Dir = os.TempDir()
-			if cmd.Run() == nil {
-				break
-			}
+	forgetContainer("preview-sharebuild-" + a.Label)
+}
+
+func (a *App) stopRun(ctx context.Context) {
+	a.Units.Stop(ctx, a.RunUnit())
+	forgetContainer("preview-share-" + a.Label)
+}
+
+// forgetContainer : les processus meurent avec l'unité, mais Podman garde une
+// fiche « en cours ». Le premier rm la marque arrêtée, le second la retire.
+func forgetContainer(name string) {
+	for i := 0; i < 2; i++ {
+		cmd := exec.Command("podman", "rm", "--force", "--ignore", "--time", "0", name)
+		cmd.Dir = os.TempDir()
+		if cmd.Run() == nil {
+			return
 		}
 	}
 }

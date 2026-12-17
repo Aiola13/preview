@@ -74,7 +74,7 @@ func TestQuickRetry(t *testing.T) {
 	var retries []int
 	q := &Quick{Units: u, Binary: "/bin/true", Dir: t.TempDir(), Wait: 50 * time.Millisecond, Poll: 10 * time.Millisecond,
 		Probe:   func(_ context.Context, pub string) bool { return pub == "https://essai-2.trycloudflare.com" },
-		OnRetry: func(n int, _ error) { retries = append(retries, n) }}
+		OnRetry: func(_ string, n int, _ error) { retries = append(retries, n) }}
 	pub, err := q.Open(context.Background(), "x", "http://127.0.0.1:4500", time.Now().Add(time.Hour))
 	if err != nil || pub != "https://essai-2.trycloudflare.com" {
 		t.Fatalf("%q %v", pub, err)
@@ -82,6 +82,16 @@ func TestQuickRetry(t *testing.T) {
 	if u.starts != 2 || len(retries) != 1 {
 		t.Fatalf("starts=%d retries=%v", u.starts, retries)
 	}
+
+	// Un succès isolé ne suffit pas : il en faut Confirm de suite.
+	u = &fakeUnits{log: quickLog}
+	n := 0
+	q.Units, q.OnRetry, q.Wait = u, nil, time.Second
+	q.Probe = func(context.Context, string) bool { n++; return n != 2 } // oui, non, oui, oui, oui
+	if _, err := q.Open(context.Background(), "x", "http://127.0.0.1:4500", time.Now().Add(time.Hour)); err != nil || n != 5 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	q.Wait = 50 * time.Millisecond
 
 	// Jamais joignable : trois essais, puis une erreur qui cite les adresses.
 	u = &fakeUnits{log: quickLog}

@@ -34,8 +34,9 @@ type Quick struct {
 	Wait     time.Duration // attente du lien joignable, par essai : 4 min par défaut
 	Attempts int           // tunnels essayés avant d'abandonner : 3 par défaut
 	Poll     time.Duration // entre deux vérifications : 2 s par défaut
+	Confirm  int           // succès de suite exigés avant de rendre le lien : 3 par défaut
 	// OnRetry est appelé quand un essai échoue et qu'un autre va commencer.
-	OnRetry func(attempt int, err error)
+	OnRetry func(id string, attempt int, err error)
 	// Probe vérifie qu'une adresse publique répond chez Cloudflare. Par défaut,
 	// une requête envoyée à une IP de Cloudflare, sans passer par le DNS.
 	Probe func(ctx context.Context, public string) bool
@@ -87,7 +88,7 @@ func (q *Quick) Open(ctx context.Context, id, local string, until time.Time) (st
 		// une nouvelle adresse, a ses chances.
 		errs = append(errs, fmt.Sprintf("essai %d : %v", n, err))
 		if q.OnRetry != nil && n < attempts {
-			q.OnRetry(n, err)
+			q.OnRetry(id, n, err)
 		}
 	}
 	return "", fmt.Errorf("aucun tunnel joignable après %d essais (%s)", attempts, strings.Join(errs, " ; "))
@@ -126,13 +127,24 @@ func (q *Quick) attempt(ctx context.Context, id, local string, until time.Time) 
 	if poll == 0 {
 		poll = 2 * time.Second
 	}
+	need := q.Confirm
+	if need == 0 {
+		need = 3
+	}
 	deadline := time.Now().Add(wait)
+	ok := 0
 	for time.Now().Before(deadline) {
 		// Cloudflare met de une à plusieurs minutes à publier un nouveau nom.
 		// Le lien n'est rendu qu'une fois joignable : demandé trop tôt, un DNS
 		// (celui d'un visiteur ou du VPS) garderait en cache « nom inconnu ».
-		if pub, ok := parseQuick(log); ok && probe(ctx, pub) {
-			return pub, nil
+		// Juste après la publication, certains serveurs de Cloudflare ne
+		// connaissent pas encore le nom : il faut plusieurs succès de suite.
+		if pub, connected := parseQuick(log); connected && probe(ctx, pub) {
+			if ok++; ok >= need {
+				return pub, nil
+			}
+		} else {
+			ok = 0
 		}
 		if !q.Alive(ctx, id) {
 			break

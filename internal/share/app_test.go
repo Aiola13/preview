@@ -136,15 +136,24 @@ func TestReal(t *testing.T) {
 	git("init", "-q", "-b", "main")
 	git("-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
 	git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "v1")
+	// Sans section share dans le commit, refus, même si le worktree en a une.
+	noShare := &App{Units: runner.Runner{}, Bin: bin, Dir: filepath.Join(tmp, "shares", "sans"), Label: "sans"}
+	write("preview.yml", baseYml)
+	git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-am", "sans share")
+	write("preview.yml", yml)
+	if _, _, err := noShare.Prepare(ctx, repo); err == nil || !strings.Contains(err.Error(), "pas dans le dernier commit") {
+		t.Fatalf("share non commité : %v", err)
+	}
+	_ = noShare.Remove(ctx, repo)
+	git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-am", "avec share")
 	write("index.html", "modification non commitée\n")
 	write(".env", "SECRET=prod\n")
 	write(".env.preview", "SECRET=dev\n")
 	write(".env.share", "DEMO=oui\n")
 
-	c := cfgOf(t, yml)
 	a := &App{Units: runner.Runner{}, Bin: bin, Dir: filepath.Join(tmp, "shares", "test-share"), Label: "test-share"}
 	defer a.Remove(ctx, repo)
-	v, err := a.Prepare(ctx, repo, c, "")
+	v, c, err := a.Prepare(ctx, repo)
 	if err != nil {
 		log, _ := os.ReadFile(a.LogPath())
 		t.Fatalf("%v\n%s", err, log)
@@ -153,7 +162,7 @@ func TestReal(t *testing.T) {
 		t.Error("modification non commitée non signalée")
 	}
 	port := 4790
-	if err := a.Start(ctx, c, port, time.Now().Add(10*time.Minute)); err != nil {
+	if err := a.Start(ctx, repo, c, port, time.Now().Add(10*time.Minute), "https://essai.trycloudflare.com"); err != nil {
 		log, _ := os.ReadFile(a.LogPath())
 		t.Fatalf("%v\n%s", err, log)
 	}
@@ -176,7 +185,7 @@ func TestReal(t *testing.T) {
 		t.Errorf("10.77.0.1 depuis le partage : %q", s)
 	}
 	env := get("/env.txt")
-	if strings.Contains(env, "SECRET") || !strings.Contains(env, "DEMO=oui") || !strings.Contains(env, "NODE_ENV=production") {
+	if strings.Contains(env, "SECRET") || !strings.Contains(env, "DEMO=oui") || !strings.Contains(env, "NODE_ENV=production") || !strings.Contains(env, "PREVIEW_URL=https://essai.trycloudflare.com") {
 		t.Errorf("variables :\n%s", env)
 	}
 	if out, _ := exec.Command("git", "-C", repo, "worktree", "list", "-v").Output(); !strings.Contains(string(out), "(detached HEAD)") || !strings.Contains(string(out), "locked") {

@@ -17,6 +17,39 @@ type Request struct {
 	Paths     []string `json:"paths,omitempty"`      // check : pages à ouvrir
 	Apply     bool     `json:"apply,omitempty"`      // clean : supprimer vraiment
 	GraceDays *int     `json:"grace_days,omitempty"` // clean : délai des worktrees, en jours
+
+	For      string `json:"for,omitempty"`      // share : durée, 24h par défaut
+	Password string `json:"password,omitempty"` // share : mot de passe choisi (sinon généré)
+	All      bool   `json:"all,omitempty"`      // unshare : tous les partages
+}
+
+// Share : le partage public d'une preview.
+type Share struct {
+	ID         string        `json:"id"` // celui de la preview
+	Project    string        `json:"project"`
+	Branch     string        `json:"branch"`
+	Path       string        `json:"path"`
+	State      string        `json:"state"` // preparing, open, failed
+	Step       string        `json:"step,omitempty"`
+	URL        string        `json:"url,omitempty"`
+	Password   string        `json:"password,omitempty"` // seulement dans la réponse qui le crée
+	Commit     string        `json:"commit,omitempty"`
+	Dirty      bool          `json:"dirty,omitempty"` // modifications non commitées, non partagées
+	CreatedAt  time.Time     `json:"created_at"`
+	Until      time.Time     `json:"until"`
+	URLChanged bool          `json:"url_changed,omitempty"` // nouveau lien après un redémarrage du VPS
+	Error      string        `json:"error,omitempty"`
+	Visits     []*ShareVisit `json:"visits,omitempty"` // les dernières, la plus récente d'abord
+	Pages      int           `json:"pages"`            // pages vues
+	Refused    int           `json:"refused"`          // essais refusés
+	Existing   bool          `json:"existing,omitempty"`
+}
+
+type ShareVisit struct {
+	At    time.Time `json:"at"`
+	IP    string    `json:"ip"`
+	Event string    `json:"event"` // page, login, refus, bloqué, expiré
+	Path  string    `json:"path"`
 }
 
 // CleanItem : une chose que le nettoyage supprime, ou garde et pourquoi.
@@ -138,6 +171,8 @@ type Response struct {
 	Removed  []string     `json:"removed,omitempty"`
 	Clean    *CleanReport `json:"clean,omitempty"`
 	Check    *CheckReport `json:"check,omitempty"`
+	Share    *Share       `json:"share,omitempty"`
+	Shares   []*Share     `json:"shares,omitempty"`
 }
 
 func runtimeDir() string {

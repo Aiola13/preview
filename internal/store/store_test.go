@@ -85,3 +85,34 @@ func TestBuilds(t *testing.T) {
 		t.Errorf("reste %d builds", len(bs))
 	}
 }
+
+func TestShares(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "p.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	until := time.Now().Add(time.Hour).Truncate(time.Second)
+	sh := &Share{Label: "app-main", Path: "/w", State: "preparing", AppPort: 4600, GwPort: 4601, Until: until}
+	if err := st.SaveShare(sh); err != nil {
+		t.Fatal(err)
+	}
+	sh.State, sh.URL, sh.Dirty = "open", "https://a.trycloudflare.com", true
+	if err := st.SaveShare(sh); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetShare("app-main")
+	if err != nil || got.State != "open" || !got.Dirty || !got.Until.Equal(until) || got.GwPort != 4601 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	used, _ := st.PortsUsed()
+	if !used[4600] || !used[4601] {
+		t.Fatalf("ports du partage libres : %v", used)
+	}
+	if err := st.DeleteShare("app-main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetShare("app-main"); err != ErrNotFound {
+		t.Fatal(err)
+	}
+}

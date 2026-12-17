@@ -46,6 +46,10 @@ const usage = `preview : environnements de test pour agents IA
   preview down                        arrête, libère le port et la route
   preview gc                          nettoie les previews dont le worktree a disparu
   preview clean [--apply] [--grace 7] vieux builds, images, worktrees fusionnés : simulation sans --apply
+  preview share [--for 24h] [--password x] [--status]
+                                      partage public de la version figée (dernier commit, section share
+                                      de preview.yml), derrière un mot de passe, 7 jours au plus
+  preview unshare [--all]             coupe le partage de cette preview (ou tous)
   preview password [--stdin]          choisit le mot de passe de l'interface web
   preview daemon                      lance le daemon (service systemd)
 
@@ -158,6 +162,52 @@ func Main(args []string) int {
 		}
 		resp, err := call(name, req)
 		return c.show(name, resp, err)
+	case "share":
+		forF := c.fs.String("for", "", "durée : 30m, 2h, 24h (par défaut), 3d ; 7 jours au plus")
+		pwF := c.fs.String("password", "", "mot de passe choisi, 8 caractères au moins (par défaut : généré)")
+		noWait := c.fs.Bool("no-wait", false, "rendre la main sans attendre le lien")
+		status := c.fs.Bool("status", false, "montrer le partage en cours, sans rien ouvrir")
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		root, err := findRoot()
+		if err != nil {
+			return c.fail(err, nil)
+		}
+		if *status {
+			return c.shareStatus(root)
+		}
+		return c.share(root, *forF, *pwF, *noWait)
+	case "unshare":
+		all := c.fs.Bool("all", false, "couper tous les partages")
+		if err := c.fs.Parse(rest); err != nil {
+			return 2
+		}
+		req := api.Request{All: *all}
+		if !*all {
+			root, err := findRoot()
+			if err != nil {
+				return c.fail(err, nil)
+			}
+			req.Path = root
+		}
+		resp, err := call("unshare", req)
+		if err != nil {
+			return c.fail(err, nil)
+		}
+		if c.json {
+			return c.printJSON(resp, resp.OK)
+		}
+		if !resp.OK {
+			return c.fail(errors.New(resp.Error), nil)
+		}
+		if len(resp.Removed) == 0 {
+			fmt.Fprintln(c.stdout, "aucun partage en cours")
+		}
+		for _, r := range resp.Removed {
+			fmt.Fprintln(c.stdout, "partage coupé :", r)
+		}
+		return 0
 	case "gateway":
 		// Commande interne : la passerelle d'un partage, lancée par le daemon.
 		conf := c.fs.String("config", "", "fichier de configuration de la passerelle")
