@@ -14,6 +14,7 @@
     page: null,        // "sessions" ou "access"
     sessions: null,
     access: null,      // réponse de GET /api/access
+    students: null,    // réponse de GET /api/students
     list: null,        // dernière liste reçue ; null tant que rien n'est chargé
     loadError: null,   // erreur du dernier chargement (le daemon a répondu)
     offline: false,    // le daemon ne répond plus du tout
@@ -697,6 +698,39 @@
   async function loadAccess() {
     try { S.access = await api("GET", "/api/access"); render(); }
     catch (e) { if (e.code !== 401) { S.access = { available: false, error: e.message }; render(); } }
+    try { S.students = await api("GET", "/api/students"); render(); }
+    catch (e) { if (e.code !== 401) { S.students = null; } }
+  }
+  // Previews d'étudiants : envoyées par git push depuis un accès, lancées en conteneur.
+  const stTone = { running: "ok", failed: "bad", stopped: "off", queued: "busy", building: "busy", starting: "busy" };
+  const stWord = { running: "En ligne", failed: "En échec", stopped: "Arrêtée", queued: "En attente", building: "Construction", starting: "Démarrage" };
+  async function studentAct(x, action) {
+    if (action === "delete" && !confirm("Supprimer la preview " + x.label + " de " + x.owner + " ? Son dépôt reste.")) return;
+    try { await api("POST", "/api/students/" + encodeURIComponent(x.label) + "/" + action); toast(action === "stop" ? x.label + " arrêtée" : x.label + " supprimée"); }
+    catch (e) { if (e.code !== 401) toast(e.message, true); }
+    loadAccess();
+  }
+  function studentsSection() {
+    const st = S.students;
+    if (!st) return null;
+    const rows = (st.apps || []).map((x) => el("li", { class: "sess acc" },
+      el("div", { class: "sess-body" },
+        el("div", { class: "sess-title" }, el("strong", { text: x.project + " · " + x.branch }),
+          el("span", { class: "badge badge-guest", text: x.owner }),
+          el("span", { class: "status tone-" + (stTone[x.state] || "off") }, el("i", { class: "dot", "aria-hidden": "true" }), stWord[x.state] || x.state)),
+        el("div", { class: "sess-meta" }, el("span", { text: "commit " + x.commit }),
+          x.state === "running" ? el("a", { class: "tap-link", href: x.url, target: "_blank", rel: "noopener", text: short(x.url) }) : el("span", { text: short(x.url) }),
+          el("span", { text: "activité " + ago(x.last_activity) })),
+        x.last_error ? el("div", { class: "sess-meta", text: x.last_error }) : null),
+      menu("Actions pour " + x.label, [
+        x.state === "running" || stTone[x.state] === "busy" ? { icon: "stop", label: "Arrêter", run: () => studentAct(x, "stop") } : null,
+        { icon: "x", label: "Supprimer", danger: true, run: () => studentAct(x, "delete") }].filter(Boolean), "st-menu-" + x.label)));
+    return el("section", { class: "group st-group", "aria-labelledby": "st-title" },
+      el("h2", { id: "st-title" }, "Previews des étudiants", el("span", { class: "count", text: String(rows.length) })),
+      rows.length ? el("ul", { class: "sessions" }, rows) : el("p", { class: "muted small", text: "Aucune pour l'instant." }),
+      el("p", { class: "p-note small" }, "Un invité envoie son projet par git push et ne voit que ses previews. Elles tournent en conteneur, sans accès au VPS ni au réseau WireGuard."),
+      el("p", { class: "p-note small" }, "Page des invités : ",
+        el("a", { class: "tap-link", href: st.portal, target: "_blank", rel: "noopener", text: short(st.portal) })));
   }
   const roleText = (r) => r === "admin" ? "Administrateur" : "Invité";
   const accessTone = { "actif": "ok", "désactivé": "off", "expiré": "bad" };
@@ -862,7 +896,8 @@
       accessActions(x)));
     return [...head, firewallBox(a.firewall), el("div", { class: "acts acc-acts" }, add),
       rows.length ? el("ul", { class: "sessions" }, rows) : el("p", { class: "muted", text: "Aucun accès." }),
-      el("p", { class: "p-note small", text: "Administrateurs : .2 à .127, tout le VPS. Invités : .128 à .254, le port 80 seulement, et leurs propres previews. Le rôle se lit dans l'adresse WireGuard, que l'appareil ne peut pas choisir." })];
+      el("p", { class: "p-note small", text: "Administrateurs : .2 à .127, tout le VPS. Invités : .128 à .254, le port 80 seulement, et leurs propres previews. Le rôle se lit dans l'adresse WireGuard, que l'appareil ne peut pas choisir." }),
+      studentsSection()];
   }
 
   function offline() {
@@ -1148,7 +1183,7 @@
     if (!force && ($(".menu:not([hidden])") || $("dialog[open]"))) return;
     const p = S.current && S.list ? S.list.find((x) => x.id === S.current) : null;
     const view = S.booting ? "boot" : !S.token ? "login" : S.page === "sessions" ? "sessions" : S.page === "access" ? "access" : S.offline ? "offline" : S.loadError && !S.current ? "failed" : !S.list ? "loading" : S.current ? "detail" : "home";
-    const key = JSON.stringify([view, S.current, view === "login" ? S.loginMessage : view === "sessions" ? S.sessions : view === "access" ? S.access : S.list, S.loadError, S.shares, S.sharePw.size,
+    const key = JSON.stringify([view, S.current, view === "login" ? S.loginMessage : view === "sessions" ? S.sessions : view === "access" ? [S.access, S.students] : S.list, S.loadError, S.shares, S.sharePw.size,
       p && p.state === "failed" ? usefulError(p) : null, Math.floor(Date.now() / 30000)]);
     if (!force && key === S.key) return;
     S.key = key;

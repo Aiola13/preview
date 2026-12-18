@@ -101,6 +101,7 @@ async function open(size, scheme, opts) {
       if (r.error) return route.fulfill({ status: r.status || 403, json: { error: r.error } });
       return route.fulfill({ json: r });
     }
+    if (u === "/api/students") return route.fulfill({ json: { apps: opts.students || [], portal: "http://etudiant.10-77-0-1.nip.io" } });
     if (u === "/api/shares") return route.fulfill({ json: opts.shares ? opts.shares() : [] });
     if (u === "/api/shares/stop-all") { await new Promise((r) => setTimeout(r, 300)); if (opts.onShare) opts.onShare("stop-all"); return route.fulfill({ json: { ok: true, removed: ["a", "b"] } }); }
     let m = u.match(/^\/api\/previews\/([^/]+)\/(share|unshare)$/);
@@ -182,7 +183,10 @@ const lab = (p) => p.label || p.id;
 const accessState = (fw, peers) => ({ get: () => ({ available: true, client_ip: "10.77.0.2", firewall: fw, peers: peers || accessPeers() }), post: () => ({ error: "non prévu" }) });
 const fakeConf = "[Interface]\nPrivateKey = " + "A".repeat(43) + "=\nAddress = 10.77.0.130/32\n\n[Peer]\nPublicKey = " + "B".repeat(43) + "=\nPresharedKey = " + "C".repeat(43) + "=\nEndpoint = vps.example.org:51820\nAllowedIPs = 10.77.0.1/32\nPersistentKeepalive = 25\n";
 scenes.push(
-  ["20-acces", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: accessState({ state: "actif" }) }],
+  ["20-acces", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: accessState({ state: "actif" }), students: [
+    { label: "marie-tel-site", owner: "marie-tel", project: "site", branch: "main", commit: "3f2a9c1", state: "running", url: "http://marie-tel-site.10-77-0-1.nip.io", last_activity: ago(300), updated_at: ago(900) },
+    { label: "marie-tel-tp2-correction", owner: "marie-tel", project: "tp2", branch: "correction", commit: "a81d0e4", state: "failed", url: "http://marie-tel-tp2-correction.10-77-0-1.nip.io", last_error: "setup ou build : code de sortie 1 (détails dans le journal)", last_activity: ago(4000), updated_at: ago(4000) },
+    { label: "client-demo-api", owner: "client-demo", project: "api", branch: "main", commit: "77bc012", state: "building", step: "setup et build dans le conteneur", url: "http://client-demo-api.10-77-0-1.nip.io", last_activity: ago(20), updated_at: ago(20) }] }],
   ["21-acces-pare-feu-inactif", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: accessState({ state: "inactif" }, accessPeers().slice(0, 2)) }],
   ["22-acces-pare-feu-essai", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: accessState({ state: "en attente", rollback_at: new Date(Date.now() + 150000).toISOString() }, accessPeers().slice(0, 2)) }],
   ["23-acces-nouveau", { list, noLogin: true, cookie: { on: true }, hash: "#/acces", access: accessState({ state: "actif" }),

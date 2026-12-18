@@ -65,12 +65,13 @@ type Daemon struct {
 	sh *shares // partages publics, nil si indisponible
 
 	acc *accessCache // accès WireGuard (service preview-access), nil hors mode wireguard
+	stu *students    // previews d'étudiants (git push), nil hors mode wireguard
 }
 
 const uiLabel = "dev"
 
 // reserved : labels gardés pour le daemon lui-même (interface web).
-var reserved = map[string]bool{"dev": true, "www": true}
+var reserved = map[string]bool{"dev": true, "www": true, studentLabel: true, "git": true}
 
 func Run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -111,6 +112,15 @@ func Run() error {
 	}
 	if err := d.setupSlice(ctx, dc); err != nil {
 		return fmt.Errorf("limites communes (%s) : %w", previewSlice, err)
+	}
+	if d.acc != nil {
+		if err := d.initStudents(ctx, stateDir); err != nil {
+			log.Printf("previews d'étudiants indisponibles : %v", err)
+			d.stu = nil
+		} else {
+			log.Printf("previews d'étudiants : %d par accès, %s et %g cœur chacune ; ensemble %g cœurs, %s",
+				dc.StudentApps, dc.StudentMemory, dc.StudentCPU, dc.StudentCPUTotal, dc.StudentMemoryTotal)
+		}
 	}
 	log.Printf("limites communes des previews : %g cœurs, %s de mémoire, %d process", dc.CPUTotal, dc.MemoryTotal, dc.TasksTotal)
 	go d.flushActivity(ctx)
@@ -167,6 +177,7 @@ func (d *Daemon) flushActivity(ctx context.Context) {
 		d.activity.Range(func(k, v any) bool {
 			d.activity.Delete(k)
 			_ = d.store.TouchLabel(k.(string), v.(time.Time))
+			_ = d.store.TouchStudentApp(k.(string), v.(time.Time))
 			return true
 		})
 	}
@@ -456,6 +467,7 @@ func (d *Daemon) restore(ctx context.Context) {
 		}
 	}
 	routes = append(routes, publish.Route{Label: uiLabel, Port: d.uiPort})
+	routes = append(routes, d.studentRestore(ctx)...)
 	if err := d.pub.Sync(ctx, routes); err != nil {
 		log.Printf("sync des routes : %v", err)
 	}

@@ -93,6 +93,9 @@ func (d *Daemon) startUI(ctx context.Context) error {
 	handler := u.routes()
 	if px, ok := d.pub.(*publish.Proxy); ok {
 		px.Handle(uiLabel, handler)
+		if d.stu != nil {
+			px.Handle(studentLabel, d.studentHandler())
+		}
 	}
 	if u.byPort {
 		log.Printf("interface web : servie par IP et port, sans connexion persistante (un cookie partirait aussi vers les previews)")
@@ -134,6 +137,9 @@ func (u *ui) routes() http.Handler {
 	mux.HandleFunc("POST /api/access", u.auth(u.accessCreate))
 	mux.HandleFunc("POST /api/access/{id}/{action}", u.auth(u.accessAction))
 	mux.HandleFunc("POST /api/access/firewall/{action}", u.auth(u.accessFirewall))
+	mux.HandleFunc("GET /api/students", u.auth(u.studentList))
+	mux.HandleFunc("GET /api/students/{label}/{action}", u.auth(u.studentAdmin))
+	mux.HandleFunc("POST /api/students/{label}/{action}", u.auth(u.studentAdmin))
 	mux.HandleFunc("GET /api/previews", u.auth(u.list))
 	mux.HandleFunc("GET /api/previews/{id}", u.auth(u.get))
 	mux.HandleFunc("POST /api/previews/{id}/reload", u.auth(u.reload))

@@ -366,3 +366,33 @@ fieldset.field legend { font-weight: 600; font-size: .9375rem; padding: 0; margi
 /* Le menu ⋯ d'un accès reste en haut à droite, même sur téléphone. */
 .sess.acc { align-items: flex-start; }
 @media (max-width: 560px) { .sess.acc { flex-direction: row; padding-right: 8px; } .sess.acc .menu-wrap { margin-top: -6px; } }
+
+/* ---- page étudiant ---- */
+.st-note { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; margin: 0 0 16px; border-radius: var(--r);
+  background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--line)); }
+.st-note .icon { color: var(--warn); margin-top: 2px; }
+.st-apps { list-style: none; margin: 0 0 20px; padding: 0; display: grid; gap: 12px; }
+.st-app { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 14px 16px; display: grid; gap: 8px; }
+.st-head { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
+.st-name { display: grid; min-width: 0; }
+.st-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.st-meta a { overflow-wrap: anywhere; }
+.st-err { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--sunk); font-size: .875rem; overflow-wrap: anywhere; white-space: pre-wrap; }
+.st-err.bad { background: var(--bad-soft); color: var(--bad); }
+.st-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.st-app .log { height: min(48vh, 420px); }
+.st-how { margin-bottom: 16px; }
+.st-steps { margin: 0; padding-left: 1.25rem; display: grid; gap: 12px; }
+.st-steps > li { min-width: 0; }
+.st-steps .snippet { overflow-x: auto; max-width: 100%; }
+.st-steps details > summary { display: flex; align-items: center; gap: 8px; width: fit-content; }
+.st-steps p { margin: 0 0 6px; }
+.st-steps details { margin: 0 0 6px; }
+.st-limits { margin: 14px 0 0; }
+.st-repos { list-style: none; margin: 0; padding: 0; }
+.st-repos li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; }
+.st-repos li + li { border-top: 1px solid var(--line); }
+.toast-bad { background: var(--bad); color: #fff; }
+/* Lien isolé dans une ligne de texte : cible de 44 px au doigt, sans changer la ligne. */
+@media (pointer: coarse), (max-width: 720px) { .tap-link { display: inline-flex; align-items: center; min-height: var(--tap); overflow-wrap: anywhere; } }
+.st-group { margin-top: 28px; }

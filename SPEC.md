@@ -55,7 +55,7 @@ PersistentKeepalive = 25
 
 **Accès : rôles et service root**
 
-- Deux rôles. Un **administrateur** joint tout le VPS par wg0. Un **invité** (un étudiant, par exemple) ne joint que le proxy (`10.77.0.1:80`), et seulement les previews qu'il a lancées lui-même : ni celles des autres, ni l'interface d'administration, ni SSH, ni un autre port. Il envoie ses projets par `git push`, jamais par SSH (étape 2b).
+- Deux rôles. Un **administrateur** joint tout le VPS par wg0. Un **invité** (un étudiant, par exemple) ne joint que le proxy (`10.77.0.1:80`), et seulement les previews qu'il a lancées lui-même : ni celles des autres, ni l'interface d'administration, ni SSH, ni un autre port. Il envoie ses projets par `git push`, jamais par SSH (voir « Previews d'étudiants »).
 - Le rôle se lit dans l'adresse : `.2` à `.127` pour les administrateurs, `.128` à `.254` pour les invités. WireGuard n'accepte d'un appareil que des paquets venant de son adresse : le proxy et le pare-feu se fient à l'IP de la connexion, jamais à un en-tête. Le rôle est fixé à la création (en changer : un nouvel accès).
 - Les appareils présents avant le service (`pc`, `telephone`) restent administrateurs.
 - Chaque accès : nom, rôle, dernière connexion, expiration (1, 7 ou 30 jours, ou jamais). Désactiver coupe l'appareil et garde sa clé (réactivable) ; révoquer l'efface ; expiré, il est coupé tout seul.
@@ -71,6 +71,55 @@ PersistentKeepalive = 25
 - Sans pare-feu actif, aucun invité n'est créé ni gardé dans wg0.
 - Posé à l'essai : un minuteur systemd, armé avant la pose et indépendant du service, retire la table et les invités au bout de 3 minutes sans confirmation. Confirmé (depuis la page Accès, par WireGuard, ce qui prouve que l'accès marche), il tient, redémarrages compris : `preview-access` démarre avant wg0.
 - Désactiver ou révoquer un accès le coupe tout de suite, connexions ouvertes et sessions de l'interface comprises.
+
+## Previews d'étudiants
+
+Un invité (un étudiant) se sert du VPS comme serveur de test : il pousse un projet, il obtient une adresse. Il ne voit que ce qu'il a lancé ; un administrateur voit tout.
+
+**Sa page.** `http://etudiant.10-77-0-1.nip.io`, servie par le proxy, sans mot de passe : l'invité est reconnu par l'IP de sa connexion WireGuard, que le pare-feu et AllowedIPs empêchent d'usurper. Elle montre ses previews (état, journal, lien ; relancer, reconstruire, arrêter, supprimer), ses dépôts, ses limites et la marche à suivre. Une adresse sans accès actif est refusée. Mêmes défenses que l'interface : nom d'hôte exact, `Origin` exact sur toute action, en-tête `X-Preview-UI` exigé, CSP stricte.
+
+**Envoi par git.** `git push http://etudiant.10-77-0-1.nip.io/git/<projet>.git <branche>`, dans WireGuard, sans identifiant : le dépôt appartient à l'accès qui pousse.
+
+- Seulement le protocole « smart » de git (`info/refs`, `git-upload-pack`, `git-receive-pack`, avec leur `Content-Type` exact) : aucun fichier du dépôt n'est servi directement. Le nom du projet est validé (`[a-z0-9-]`, 40 caractères) ; aucun chemin ne mène au dépôt d'un autre.
+- Dépôts nus dans `<état>/students/<accès>/repos/`, créés au premier push, sans modèle et sans hook (`core.hooksPath=/dev/null`) : rien de ce que pousse l'étudiant ne s'exécute hors conteneur. Objets vérifiés (`fsckObjects`), taille limitée avant et pendant le push, 10 dépôts au plus.
+- Chaque branche poussée devient une preview, reconstruite à chaque push au commit reçu ; une branche supprimée supprime sa preview. Adresse : `<accès>-<projet>` pour `main` ou `master`, `<accès>-<projet>-<branche>` sinon.
+
+**Son preview.yml.** Format réduit, lu strictement (une clé inconnue est une erreur) :
+
+```yaml
+image: node:22                  # parmi les images autorisées par l'administrateur
+setup: npm install              # facultatif
+build: npm run build            # facultatif
+run: node server.js             # obligatoire ; écoute sur 0.0.0.0, port $PORT
+health: /                       # facultatif
+env:                            # facultatif ; ni PORT, ni PATH, ni HOME, ni PREVIEW_*
+  MESSAGE: bonjour
+```
+
+Mémoire, CPU, réseau, durée : jamais dans le projet, toujours dans la configuration du daemon.
+
+**Exécution.** Comme une version partagée (voir « Partage public ») : version figée au commit, setup, build et application dans un conteneur Podman sans privilège, réseau verrouillé (ni `10.77.0.1`, ni le VPS, ni les métadonnées ; Internet oui, pour les dépendances), publié sur `127.0.0.1`. Le code d'un étudiant ne tourne jamais hors d'un conteneur.
+
+**Limites** (`~/.config/preview/config.yml`, valeurs par défaut) :
+
+```yaml
+student_images: [docker.io/library/node:22, docker.io/library/python:3.13]
+student_apps: 3              # previews par accès
+student_memory: 1G           # par preview
+student_cpu: 1               # cœurs par preview
+student_repo_mb: 100         # par dépôt
+student_idle_stop: 2h        # arrêt sans visite
+student_cpu_total: 4         # tous les étudiants ensemble (preview-etudiants.slice)
+student_memory_total: 12G
+```
+
+**Cycle de vie.**
+
+- Au-delà de la limite de previews, la branche est gardée dans le dépôt mais pas lancée ; la page le dit.
+- Sans visite pendant `student_idle_stop`, la preview s'arrête ; l'étudiant la relance de sa page.
+- Accès désactivé ou expiré : ses previews s'arrêtent, ses dépôts restent. Réactivé, il les relance de sa page.
+- Accès révoqué : dépôts, previews, conteneurs et données effacés aussitôt.
+- Un administrateur voit toutes les previews d'étudiants sur la page Accès, les ouvre, les arrête ou les supprime.
 
 ## Deux modes d'adresses
 
@@ -281,7 +330,7 @@ Reste joignable : Internet, pour installer les dépendances et appeler des API p
 
 - Rien n'écoute sur l'IP publique, sauf SSH et WireGuard. Le groupe de sécurité Scaleway bloque aussi les autres ports entrants. Vérifie-le depuis l'extérieur du VPS.
 - Les previews écoutent sur `127.0.0.1` uniquement.
-- L'interface demande un mot de passe, même derrière WireGuard.
+- L'interface demande un mot de passe, même derrière WireGuard. Seule exception : la page d'un invité (voir « Previews d'étudiants »), qui le reconnaît par l'IP de son accès WireGuard et ne montre que ce qui est à lui.
 - Les previews partagent le site de l'interface et exécutent du code écrit par des agents. Une page de preview ne doit pas pouvoir piloter l'interface ni lire son API :
   - `Origin` exact, port compris, sur toute action et tout WebSocket ;
   - en-tête `X-Preview-UI` exigé sur toute requête authentifiée par cookie : une balise, un formulaire ou un `fetch` en `no-cors` ne peuvent pas le poser, et un `fetch` d'une autre origine qui le pose est bloqué par le navigateur (CORS jamais accordé). `Sec-Fetch-Site` est vérifié en plus quand le navigateur l'envoie, ce qu'il ne fait pas en http.
@@ -294,6 +343,7 @@ Reste joignable : Internet, pour installer les dépendances et appeler des API p
   - Le listener local (`127.0.0.1:<ui_port>`, pour la CLI et les tests) ne connaît pas l'IP de l'appareil : jeton seulement, cookie ignoré.
 - Un invité WireGuard ne joint ni l'interface, ni SSH, ni une preview qu'il n'a pas lancée (pare-feu de wg0 et proxy, voir « Accès »). Une session de l'interface tombe dès que l'accès qui tient son IP est désactivé, révoqué ou remplacé.
 - L'interface n'accepte aucune commande libre : seulement les actions prévues, sur des previews connues.
+- Le code d'un invité ne s'exécute que dans un conteneur verrouillé : ni hook git, ni build, ni application hors conteneur.
 - `output` ne peut pas désigner un fichier hors du worktree, y compris par lien symbolique.
 - Aucun secret de production sur ce VPS.
 
@@ -362,8 +412,11 @@ Arrête-toi à la fin de chaque étape et montre ce qui fonctionne.
 
 - [ ] Un invité, connecté par l'IP publique comme un téléphone, ne joint que ses propres previews : ni celle d'un autre, ni l'interface (même avec un en-tête `X-Forwarded-For`), ni SSH, ni un autre port. Un accès révoqué est coupé tout de suite, connexion ouverte comprise.
 - [ ] Sans confirmation, le pare-feu de wg0 et les invités sont retirés au bout de 3 minutes ; l'accès des administrateurs et SSH ne sont jamais coupés.
+- [ ] Deux étudiants poussent chacun un projet par git : chacun joint sa preview, ni celle de l'autre, ni le dépôt de l'autre, ni l'interface. Depuis son conteneur, un étudiant ne joint ni le proxy WireGuard, ni le VPS, ni les métadonnées. Révoqué, il est coupé et tout ce qui est à lui est effacé ; les autres ne perdent rien.
 - [ ] dev ne crée aucun accès sans le mot de passe, ne lit ni son hash ni l'état du service, et ne peut remplacer aucun binaire lancé par systemd. Aucune clé privée d'appareil n'est écrite.
 
 Test de bout en bout du partage, par le vrai lien Cloudflare : `tests/share/e2e.sh` (une dizaine de minutes).
 
 Accès : `tests/access/lab.sh` (vrai WireGuard, vrai pare-feu et vrai retour arrière, dans des espaces réseau isolés, sans toucher au VPS) et `tests/access/e2e.sh` (de vrais appareils par l'IP publique, à travers le vrai pare-feu et le vrai proxy).
+
+Étudiants : `tests/students/e2e.sh` (deux vrais invités par l'IP publique, vrai `git push`, vrais conteneurs, révocation) et `tests/ui/etudiant.mjs` (la page étudiant dans Chromium).

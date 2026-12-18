@@ -86,6 +86,23 @@ CREATE TABLE IF NOT EXISTS sessions (
   last_seen  INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS student_apps (
+  label         TEXT PRIMARY KEY,
+  access        TEXT NOT NULL,
+  owner         TEXT NOT NULL,
+  project       TEXT NOT NULL,
+  branch        TEXT NOT NULL,
+  commit_id     TEXT NOT NULL DEFAULT '',
+  port          INTEGER NOT NULL UNIQUE,
+  desired       TEXT NOT NULL DEFAULT 'stopped',
+  state         TEXT NOT NULL DEFAULT 'stopped',
+  step          TEXT NOT NULL DEFAULT '',
+  last_error    TEXT NOT NULL DEFAULT '',
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  last_activity INTEGER NOT NULL,
+  UNIQUE (access, project, branch)
+);
 CREATE TABLE IF NOT EXISTS images (
   name      TEXT PRIMARY KEY,
   last_used INTEGER NOT NULL
@@ -189,17 +206,19 @@ func (s *Store) Delete(path string) error {
 	return err
 }
 
-// LabelTaken dit si label est déjà utilisé par un autre worktree.
+// LabelTaken dit si label est déjà utilisé par un autre worktree, ou par
+// une preview d'étudiant.
 func (s *Store) LabelTaken(label, exceptPath string) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM previews WHERE label = ? AND path <> ?`, label, exceptPath).Scan(&n)
+	err := s.db.QueryRow(`SELECT (SELECT count(*) FROM previews WHERE label = ? AND path <> ?)
+  + (SELECT count(*) FROM student_apps WHERE label = ?)`, label, exceptPath, label).Scan(&n)
 	return n > 0, err
 }
 
 // PortsUsed renvoie les ports réservés.
 func (s *Store) PortsUsed() (map[int]bool, error) {
 	rows, err := s.db.Query(`SELECT port FROM previews WHERE port <> 0
-UNION SELECT app_port FROM shares UNION SELECT gw_port FROM shares`)
+UNION SELECT app_port FROM shares UNION SELECT gw_port FROM shares UNION SELECT port FROM student_apps`)
 	if err != nil {
 		return nil, err
 	}
@@ -471,4 +490,98 @@ func (s *Store) DeleteExpiredSessions(now time.Time) ([]string, error) {
 	rows.Close()
 	_, err = s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now.Unix())
 	return ids, err
+}
+
+// StudentApp : une preview lancée par un accès WireGuard (un étudiant), par
+// git push. Une par branche poussée.
+type StudentApp struct {
+	Label        string
+	Access       string // identifiant de l'accès (service preview-access)
+	Owner        string // nom de l'accès à la création, pour l'affichage
+	Project      string
+	Branch       string
+	Commit       string
+	Port         int
+	Desired      string // running ou stopped
+	State        string // queued, building, starting, running, failed, stopped
+	Step         string
+	LastError    string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	LastActivity time.Time
+}
+
+const studentCols = `label, access, owner, project, branch, commit_id, port, desired, state, step, last_error, created_at, updated_at, last_activity`
+
+func scanStudent(row interface{ Scan(...any) error }) (*StudentApp, error) {
+	var a StudentApp
+	var c, u, l int64
+	err := row.Scan(&a.Label, &a.Access, &a.Owner, &a.Project, &a.Branch, &a.Commit, &a.Port, &a.Desired, &a.State, &a.Step, &a.LastError, &c, &u, &l)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	a.CreatedAt, a.UpdatedAt, a.LastActivity = time.Unix(c, 0), time.Unix(u, 0), time.Unix(l, 0)
+	return &a, nil
+}
+
+func (s *Store) StudentApp(label string) (*StudentApp, error) {
+	return scanStudent(s.db.QueryRow(`SELECT `+studentCols+` FROM student_apps WHERE label = ?`, label))
+}
+
+func (s *Store) StudentAppFor(access, project, branch string) (*StudentApp, error) {
+	return scanStudent(s.db.QueryRow(`SELECT `+studentCols+` FROM student_apps WHERE access = ? AND project = ? AND branch = ?`, access, project, branch))
+}
+
+// StudentApps rend les previews d'un accès, ou de tous si access est vide.
+func (s *Store) StudentApps(access string) ([]*StudentApp, error) {
+	q := `SELECT ` + studentCols + ` FROM student_apps`
+	var args []any
+	if access != "" {
+		q += ` WHERE access = ?`
+		args = append(args, access)
+	}
+	rows, err := s.db.Query(q+` ORDER BY owner, project, branch`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*StudentApp
+	for rows.Next() {
+		a, err := scanStudent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveStudentApp(a *StudentApp) error {
+	now := time.Now()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.LastActivity.IsZero() {
+		a.LastActivity = now
+	}
+	a.UpdatedAt = now
+	_, err := s.db.Exec(`INSERT INTO student_apps (`+studentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(label) DO UPDATE SET commit_id=excluded.commit_id, desired=excluded.desired, state=excluded.state,
+  step=excluded.step, last_error=excluded.last_error, updated_at=excluded.updated_at, last_activity=excluded.last_activity`,
+		a.Label, a.Access, a.Owner, a.Project, a.Branch, a.Commit, a.Port, a.Desired, a.State, a.Step, a.LastError,
+		a.CreatedAt.Unix(), a.UpdatedAt.Unix(), a.LastActivity.Unix())
+	return err
+}
+
+func (s *Store) TouchStudentApp(label string, t time.Time) error {
+	_, err := s.db.Exec(`UPDATE student_apps SET last_activity = ? WHERE label = ? AND last_activity < ?`, t.Unix(), label, t.Unix())
+	return err
+}
+
+func (s *Store) DeleteStudentApp(label string) error {
+	_, err := s.db.Exec(`DELETE FROM student_apps WHERE label = ?`, label)
+	return err
 }

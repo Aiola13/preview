@@ -78,8 +78,11 @@ func (d *Daemon) gate(ip net.IP, label string) string {
 	if access.RoleOfIP(ip) != access.RoleGuest {
 		return ""
 	}
+	if studentGateOK(ip, label) && d.stu != nil {
+		return ""
+	}
 	if label == uiLabel {
-		return "L'interface est réservée aux administrateurs. Un accès invité n'ouvre que les previews qui lui ont été données."
+		return "L'interface est réservée aux administrateurs. Ta page est sur http://" + d.studentHost() + "."
 	}
 	if d.acc == nil {
 		return "Cette adresse ne t'est pas ouverte."
@@ -91,14 +94,10 @@ func (d *Daemon) gate(ip net.IP, label string) string {
 	return ""
 }
 
-// ownedBy dit si la preview a été lancée par cet accès. Un invité ne lance
-// encore rien : aucune preview ne lui appartient.
-func (d *Daemon) ownedBy(accessID, label string) bool { return false }
-
 func (d *Daemon) accessLoop(ctx context.Context, u *ui) {
 	warned := false
 	for {
-		if _, err := d.acc.refresh(ctx); err != nil {
+		if list, err := d.acc.refresh(ctx); err != nil {
 			if !warned {
 				log.Printf("accès : %v (les invités n'ont accès à rien tant que le service ne répond pas)", err)
 				warned = true
@@ -106,6 +105,7 @@ func (d *Daemon) accessLoop(ctx context.Context, u *ui) {
 		} else {
 			warned = false
 			u.reconcileSessions()
+			d.studentReconcile(ctx, list)
 		}
 		select {
 		case <-ctx.Done():

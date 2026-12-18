@@ -46,10 +46,26 @@ type App struct {
 	Dir   string // <état>/shares/<label>
 	Label string
 	Slice string
+
+	// Les champs suivants servent aux previews d'étudiants (internal/student) ;
+	// vides, l'App est celle d'un partage public.
+	Kind   string                                   // "student" : noms d'unités et variables propres
+	Commit string                                   // commit à figer au lieu de HEAD
+	Load   func(dir string) (*config.Config, error) // lecture de preview.yml dans la version figée
+	URL    string                                   // adresse de la preview, pour PREVIEW_URL
 }
 
-func (a *App) RunUnit() string   { return "preview_share-" + a.Label + ".service" }
-func (a *App) BuildUnit() string { return "preview_sharebuild-" + a.Label + ".service" }
+func (a *App) kind() string {
+	if a.Kind == "" {
+		return "share"
+	}
+	return a.Kind
+}
+func (a *App) student() bool     { return a.Kind == "student" }
+func (a *App) RunUnit() string   { return "preview_" + a.kind() + "-" + a.Label + ".service" }
+func (a *App) BuildUnit() string { return "preview_" + a.kind() + "build-" + a.Label + ".service" }
+func (a *App) runName() string   { return "preview-" + a.kind() + "-" + a.Label }
+func (a *App) buildName() string { return "preview-" + a.kind() + "build-" + a.Label }
 func (a *App) LogPath() string   { return filepath.Join(a.Dir, "app.log") }
 func (a *App) src() string       { return filepath.Join(a.Dir, "src") }
 func (a *App) data() string      { return filepath.Join(a.Dir, "data") }
@@ -83,9 +99,19 @@ func (a *App) Prepare(ctx context.Context, repo string) (*Version, *config.Confi
 		return nil, nil, err
 	}
 	_ = os.Remove(a.LogPath())
-	a.Logf("=== partage %s, %s ===", a.Label, time.Now().Format("2006-01-02 15:04:05"))
+	what := "partage"
+	if a.student() {
+		what = "build"
+	}
+	a.Logf("=== %s %s, %s ===", what, a.Label, time.Now().Format("2006-01-02 15:04:05"))
 
-	v, err := head(repo)
+	var v *Version
+	var err error
+	if a.Commit != "" {
+		v, err = commitOf(repo, a.Commit)
+	} else {
+		v, err = head(repo)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -95,7 +121,7 @@ func (a *App) Prepare(ctx context.Context, repo string) (*Version, *config.Confi
 	if err := a.removeWorktree(repo); err != nil {
 		return nil, nil, err
 	}
-	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "add", "--detach", "--lock", "--reason", "preview share : version figée", "--quiet", a.src(), v.Commit).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "add", "--detach", "--lock", "--reason", "preview : version figée", "--quiet", a.src(), v.Commit).CombinedOutput(); err != nil {
 		return nil, nil, fmt.Errorf("worktree du partage : %v : %s", err, strings.TrimSpace(string(out)))
 	}
 	a.Logf("version figée : commit %s, dans %s", v.Short, a.src())
@@ -128,18 +154,21 @@ func (a *App) Prepare(ctx context.Context, repo string) (*Version, *config.Confi
 		a.Logf("setup et build : %s (image %s)", cmd, sh.Image)
 	}
 	err = a.Units.RunWait(ctx, runner.Spec{
-		Unit: a.BuildUnit(), Desc: "preview " + a.Label + " : build du partage", Dir: a.Dir,
-		Argv:   a.podman("preview-sharebuild-"+a.Label, sh.Image, cmd, 0),
+		Unit: a.BuildUnit(), Desc: "preview " + a.Label + " : build (" + a.kind() + ")", Dir: a.Dir,
+		Argv:   a.podman(a.buildName(), sh.Image, cmd, 0),
 		Memory: sh.Memory, CPU: sh.CPU, Slice: a.Slice, LogPath: a.LogPath(), Timeout: sh.Timeout.Duration,
 	})
 	if err != nil {
-		return v, nil, fmt.Errorf("build du partage : %v", err)
+		return v, nil, fmt.Errorf("setup ou build : %v (détails dans le journal)", err)
 	}
 	return v, cfg, nil
 }
 
 // Config lit preview.yml dans la version figée.
 func (a *App) Config() (*config.Config, error) {
+	if a.Load != nil {
+		return a.Load(a.src())
+	}
 	cfg, err := config.Load(a.src())
 	if err != nil {
 		return nil, fmt.Errorf("version figée : %w", err)
@@ -163,7 +192,7 @@ func (a *App) Start(ctx context.Context, repo string, cfg *config.Config, port i
 	sh := cfg.Share
 	left := time.Until(until)
 	if left <= 0 {
-		return errors.New("partage expiré")
+		return errors.New("délai dépassé")
 	}
 	a.stopRun(ctx)
 	// Les variables sont réécrites : PREVIEW_URL change à chaque tunnel.
@@ -172,8 +201,8 @@ func (a *App) Start(ctx context.Context, repo string, cfg *config.Config, port i
 	}
 	a.Logf("lancement : %s, sur 127.0.0.1:%d", sh.Run, port)
 	err := a.Units.Start(ctx, runner.Spec{
-		Unit: a.RunUnit(), Desc: "preview " + a.Label + " : version partagée", Dir: a.Dir,
-		Argv:   a.podman("preview-share-"+a.Label, sh.Image, sh.Run, port),
+		Unit: a.RunUnit(), Desc: "preview " + a.Label + " : application (" + a.kind() + ")", Dir: a.Dir,
+		Argv:   a.podman(a.runName(), sh.Image, sh.Run, port),
 		Memory: sh.Memory, CPU: sh.CPU, Slice: a.Slice, LogPath: a.LogPath(), Timeout: left,
 	})
 	if err != nil {
@@ -197,12 +226,12 @@ func (a *App) Alive(ctx context.Context) bool {
 func (a *App) Stop(ctx context.Context) {
 	a.stopRun(ctx)
 	a.Units.Stop(ctx, a.BuildUnit())
-	forgetContainer("preview-sharebuild-" + a.Label)
+	forgetContainer(a.buildName())
 }
 
 func (a *App) stopRun(ctx context.Context) {
 	a.Units.Stop(ctx, a.RunUnit())
-	forgetContainer("preview-share-" + a.Label)
+	forgetContainer(a.runName())
 }
 
 // forgetContainer : les processus meurent avec l'unité, mais Podman garde une
@@ -320,15 +349,22 @@ func (a *App) writeEnv(repo string, cfg *config.Config, public string) error {
 	for _, k := range keys {
 		set(k, expand(sh.Env[k]))
 	}
-	set("NODE_ENV", "production")
 	set("PORT", strconv.Itoa(appPort))
 	set("HOME", homeDir)
-	set("PREVIEW_ID", a.Label+"-share")
-	set("PREVIEW_SHARE", "1")
 	set("PREVIEW_DATA_DIR", dataDir)
+	if a.student() {
+		// Pas de NODE_ENV imposé : npm install sauterait les devDependencies.
+		set("PREVIEW_ID", a.Label)
+		public = a.URL
+	} else {
+		set("NODE_ENV", "production")
+		set("PREVIEW_ID", a.Label+"-share")
+		set("PREVIEW_SHARE", "1")
+	}
 	if public != "" {
 		set("PREVIEW_URL", public)
-		set("PREVIEW_HOST", strings.TrimPrefix(public, "https://"))
+		host := strings.TrimPrefix(strings.TrimPrefix(public, "https://"), "http://")
+		set("PREVIEW_HOST", strings.TrimSuffix(host, "/"))
 	}
 	var b strings.Builder
 	for _, k := range order {
@@ -413,6 +449,17 @@ func head(repo string) (*Version, error) {
 	return v, nil
 }
 
+// commitOf vérifie que commit existe dans repo (un dépôt nu d'étudiant).
+func commitOf(repo, commit string) (*Version, error) {
+	out, err := exec.Command("git", "-C", repo, "rev-parse", "--verify", "--end-of-options", commit+"^{commit}").Output()
+	if err != nil {
+		return nil, fmt.Errorf("commit %s introuvable", commit)
+	}
+	v := &Version{Commit: strings.TrimSpace(string(out))}
+	v.Short = v.Commit[:min(12, len(v.Commit))]
+	return v, nil
+}
+
 func (a *App) waitHealthy(ctx context.Context, port int, health string, timeout time.Duration) error {
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, health)
 	client := &http.Client{Timeout: 3 * time.Second,
@@ -421,7 +468,7 @@ func (a *App) waitHealthy(ctx context.Context, port int, health string, timeout 
 	last := "aucune réponse"
 	for {
 		if st, err := a.Units.State(ctx, a.RunUnit()); err == nil && !st.Running() {
-			return fmt.Errorf("version partagée : %s avant de répondre sur %s", st.Describe(), health)
+			return fmt.Errorf("application : %s avant de répondre sur %s", st.Describe(), health)
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if resp, err := client.Do(req); err == nil {
@@ -432,7 +479,7 @@ func (a *App) waitHealthy(ctx context.Context, port int, health string, timeout 
 			last = "HTTP " + strconv.Itoa(resp.StatusCode)
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("version partagée : pas de réponse correcte sur %s après %s (dernier essai : %s)", health, timeout, last)
+			return fmt.Errorf("application : pas de réponse correcte sur %s après %s (dernier essai : %s)", health, timeout, last)
 		}
 		select {
 		case <-ctx.Done():

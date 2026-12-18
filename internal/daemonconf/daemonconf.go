@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -45,6 +46,19 @@ type Config struct {
 	CleanupBuildsDays    int    `yaml:"cleanup_builds_days"`    // builds plus vieux, sauf le dernier réussi
 	CleanupImagesDays    int    `yaml:"cleanup_images_days"`    // images inutilisées depuis
 	CleanupWorktreesDays int    `yaml:"cleanup_worktrees_days"` // worktrees fusionnés et propres, intouchés depuis
+
+	// Previews d'étudiants : envoyées par git push depuis un accès WireGuard,
+	// lancées en conteneur. Limites par accès, puis pour tous ensemble
+	// (tranche preview-etudiants.slice, à l'intérieur de preview.slice).
+	StudentImages      []string      `yaml:"student_images"`       // images autorisées, nom complet
+	StudentApps        int           `yaml:"student_apps"`         // previews par accès
+	StudentMemory      string        `yaml:"student_memory"`       // par preview
+	StudentCPU         float64       `yaml:"student_cpu"`          // cœurs par preview
+	StudentRepoMB      int           `yaml:"student_repo_mb"`      // taille d'un dépôt
+	StudentIdleStop    string        `yaml:"student_idle_stop"`    // arrêt sans visite
+	StudentCPUTotal    float64       `yaml:"student_cpu_total"`    // tous les étudiants
+	StudentMemoryTotal string        `yaml:"student_memory_total"` // tous les étudiants
+	StudentIdle        time.Duration `yaml:"-"`
 }
 
 const (
@@ -160,6 +174,9 @@ func (c *Config) defaults() error {
 			return fmt.Errorf("%s %d : 1 jour au moins", d.name, *d.v)
 		}
 	}
+	if err := c.studentDefaults(); err != nil {
+		return err
+	}
 	switch c.Mode {
 	case ModeLocal, ModeWireGuard:
 	case ModeDomain:
@@ -176,5 +193,67 @@ func (c *Config) defaults() error {
 	if _, _, err := net.ParseCIDR(c.AllowNet); err != nil {
 		return fmt.Errorf("allow_net invalide : %w", err)
 	}
+	return nil
+}
+
+var (
+	memRe   = regexp.MustCompile(`^[1-9][0-9]*[MGT]$`)
+	imageRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*\.[a-z]+(:[0-9]+)?/[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+)
+
+func (c *Config) studentDefaults() error {
+	if len(c.StudentImages) == 0 {
+		c.StudentImages = []string{"docker.io/library/node:22", "docker.io/library/python:3.13"}
+	}
+	for _, im := range c.StudentImages {
+		if !imageRe.MatchString(im) {
+			return fmt.Errorf("student_images : %q, donne le nom complet avec registre et tag (exemple : docker.io/library/node:22)", im)
+		}
+	}
+	if c.StudentApps == 0 {
+		c.StudentApps = 3
+	}
+	if c.StudentApps < 1 || c.StudentApps > 20 {
+		return fmt.Errorf("student_apps %d : entre 1 et 20", c.StudentApps)
+	}
+	for _, m := range []struct {
+		v    *string
+		def  string
+		name string
+	}{{&c.StudentMemory, "1G", "student_memory"}, {&c.StudentMemoryTotal, "12G", "student_memory_total"}} {
+		*m.v = strings.ToUpper(strings.TrimSpace(*m.v))
+		if *m.v == "" {
+			*m.v = m.def
+		}
+		if !memRe.MatchString(*m.v) {
+			return fmt.Errorf("%s invalide %q (exemple : 1G)", m.name, *m.v)
+		}
+	}
+	if c.StudentCPU == 0 {
+		c.StudentCPU = 1
+	}
+	if c.StudentCPUTotal == 0 {
+		c.StudentCPUTotal = min(4, c.CPUTotal)
+	}
+	if c.StudentCPU < 0.1 || c.StudentCPU > c.StudentCPUTotal {
+		return fmt.Errorf("student_cpu %g : entre 0.1 et student_cpu_total (%g)", c.StudentCPU, c.StudentCPUTotal)
+	}
+	if c.StudentCPUTotal > c.CPUTotal {
+		return fmt.Errorf("student_cpu_total %g : au plus cpu_total (%g)", c.StudentCPUTotal, c.CPUTotal)
+	}
+	if c.StudentRepoMB == 0 {
+		c.StudentRepoMB = 100
+	}
+	if c.StudentRepoMB < 1 || c.StudentRepoMB > 2048 {
+		return fmt.Errorf("student_repo_mb %d : entre 1 et 2048", c.StudentRepoMB)
+	}
+	if c.StudentIdleStop == "" {
+		c.StudentIdleStop = "2h"
+	}
+	d, err := time.ParseDuration(c.StudentIdleStop)
+	if err != nil || d < time.Minute {
+		return fmt.Errorf("student_idle_stop %q : une durée d'une minute au moins (exemple : 2h)", c.StudentIdleStop)
+	}
+	c.StudentIdle = d
 	return nil
 }
