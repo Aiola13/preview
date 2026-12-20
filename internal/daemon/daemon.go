@@ -28,6 +28,7 @@ import (
 	"preview/internal/pathutil"
 	"preview/internal/publish"
 	"preview/internal/runner"
+	"preview/internal/shell"
 	"preview/internal/store"
 )
 
@@ -66,6 +67,8 @@ type Daemon struct {
 
 	acc *accessCache // accès WireGuard (service preview-access), nil hors mode wireguard
 	stu *students    // previews d'étudiants (git push), nil hors mode wireguard
+
+	term *shell.Tmux // shell de l'interface (tmux), nil si indisponible
 }
 
 const uiLabel = "dev"
@@ -123,6 +126,7 @@ func Run() error {
 		}
 	}
 	log.Printf("limites communes des previews : %g cœurs, %s de mémoire, %d process", dc.CPUTotal, dc.MemoryTotal, dc.TasksTotal)
+	d.initShell(ctx)
 	go d.flushActivity(ctx)
 	go d.janitor(ctx)
 	go d.cleanLoop(ctx)

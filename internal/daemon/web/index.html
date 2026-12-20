@@ -5,15 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
+<meta name="csp-nonce" content="{{NONCE}}">
 <title>preview</title>
 <link rel="stylesheet" href="app.css">
 <script src="qr.js" defer></script>
+<script src="shell.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Aller au contenu</a>
 <header class="top" id="top"></header>
 <main id="main" tabindex="-1"><noscript>L'interface a besoin de JavaScript.</noscript></main>
+<section id="shell" class="shell" hidden aria-label="Shell"></section>
 <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 </body>
 </html>

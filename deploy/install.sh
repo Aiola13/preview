@@ -16,6 +16,7 @@
 #   sudo deploy/install.sh harden            coupe LLMNR et mDNS de systemd-resolved
 #   sudo deploy/install.sh check             vérifie l'installation, sans rien modifier
 #   sudo deploy/install.sh access-deps       nftables (le paquet seul, son service reste désactivé)
+#   sudo deploy/install.sh shell             tmux, pour le shell de l'interface
 #   sudo deploy/install.sh access            service root preview-access, mot de passe d'accès,
 #                                            pare-feu de wg0 à l'essai (retiré seul après 3 min sans confirmation)
 #   sudo deploy/install.sh access-confirm    confirme le pare-feu de wg0 (aussi possible depuis la page Accès)
@@ -551,6 +552,16 @@ EOF
   echo "$cfg écrit"
 }
 
+# shell : tmux, pour le shell de l'interface. Rien d'autre : le shell tourne
+# avec l'utilisateur dev, sans sudo, dans une unité systemd de dev.
+cmd_shell() {
+  if ! command -v tmux >/dev/null; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tmux
+  fi
+  tmux -V
+}
+
 # playwright : le navigateur vient de Debian (mises à jour de sécurité par
 # apt) ; Playwright lui-même est installé en tant que dev, en version fixée.
 cmd_playwright() {
@@ -679,6 +690,16 @@ cmd_check() {
     printf '  info    %s\n' "service d'accès non installé : lance access pour la page Accès et les invités"
   fi
 
+  echo "Shell"
+  if command -v tmux >/dev/null; then
+    ok "$(tmux -V)"
+    [ "$(as_dev systemctl --user is-active preview-shell.service 2>/dev/null)" = active ] &&
+      ok "serveur tmux du shell actif (preview-shell.service, hors du daemon)" || ko "preview-shell.service inactif : relance preview"
+  else
+    printf '  info    %s\n' "tmux absent : lance shell pour le shell de l'interface"
+  fi
+  sudo -l -U "$DEV_USER" 2>/dev/null | grep -q "may run" && ko "$DEV_USER a des droits sudo : le shell de l'interface les aurait" || ok "$DEV_USER sans sudo"
+
   echo "Partage"
   command -v cloudflared >/dev/null && ok "$(cloudflared --version 2>/dev/null | head -1)" || ko "cloudflared absent : lance cloudflared"
   systemctl list-unit-files cloudflared.service >/dev/null 2>&1 && systemctl is-enabled --quiet cloudflared 2>/dev/null &&
@@ -705,6 +726,7 @@ cmd_all() {
   echo "== preview"; cmd_build
   echo "== Config";  cmd_config
   echo "== Service"; cmd_daemon
+  echo "== Shell";   cmd_shell
   echo "== Playwright"; cmd_playwright
   echo "== cloudflared"; cmd_cloudflared
   if [ $harden = 1 ]; then echo "== LLMNR"; cmd_harden; fi
@@ -725,6 +747,7 @@ case "${1:-}" in
   wg-setup)  cmd_wg_setup ;;
   wg-add)    cmd_wg_add "${2:-}" "${3:-admin}" ;;
   access-deps) cmd_access_deps ;;
+  shell)     cmd_shell ;;
   access)    cmd_access ;;
   access-confirm) cmd_access_confirm ;;
   access-off) cmd_access_off ;;

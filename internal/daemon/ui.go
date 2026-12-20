@@ -65,6 +65,8 @@ type ui struct {
 	sessions   map[string]*store.Session // cache : hash du cookie -> session
 	streams    map[string]map[int]context.CancelFunc
 	nextStream int
+
+	shellTickets map[string]shellTicket // ouverture du shell, à usage unique
 }
 
 type ticket struct {
@@ -123,7 +125,10 @@ func (d *Daemon) startUI(ctx context.Context) error {
 func (u *ui) routes() http.Handler {
 	static, _ := fs.Sub(webFS, "web")
 	mux := http.NewServeMux()
-	mux.Handle("GET /{$}", http.FileServerFS(static))
+	mux.HandleFunc("GET /{$}", u.index)
+	// xterm.js : dossier versionné, le navigateur peut le garder en cache.
+	mux.Handle("GET /vendor/", cacheable(http.FileServerFS(static)))
+	mux.Handle("GET /shell.js", http.FileServerFS(static))
 	mux.Handle("GET /app.js", http.FileServerFS(static))
 	mux.Handle("GET /app.css", http.FileServerFS(static))
 	mux.Handle("GET /qr.js", http.FileServerFS(static))
@@ -140,6 +145,11 @@ func (u *ui) routes() http.Handler {
 	mux.HandleFunc("GET /api/students", u.auth(u.studentList))
 	mux.HandleFunc("GET /api/students/{label}/{action}", u.auth(u.studentAdmin))
 	mux.HandleFunc("POST /api/students/{label}/{action}", u.auth(u.studentAdmin))
+	mux.HandleFunc("GET /api/shell", u.auth(u.shellList))
+	mux.HandleFunc("POST /api/shell", u.auth(u.shellNew))
+	mux.HandleFunc("POST /api/shell/{tab}/close", u.auth(u.shellClose))
+	mux.HandleFunc("POST /api/shell/{tab}/ticket", u.auth(u.shellTicket))
+	mux.HandleFunc("GET /api/shell/{tab}/ws", u.shellWS) // ticket, cookie de la même session, Origin exact
 	mux.HandleFunc("GET /api/previews", u.auth(u.list))
 	mux.HandleFunc("GET /api/previews/{id}", u.auth(u.get))
 	mux.HandleFunc("POST /api/previews/{id}/reload", u.auth(u.reload))
@@ -193,6 +203,30 @@ func (u *ui) guard(h http.Handler) http.Handler {
 			http.Error(w, "origine absente", http.StatusForbidden)
 			return
 		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// index sert la page avec un nonce tiré à chaque requête : xterm.js crée ses
+// propres balises <style>, que la CSP n'accepte que si elles portent ce nonce.
+// Il pose aussi des couleurs par l'attribut style (couleurs 24 bits), d'où
+// style-src-attr : un attribut style n'exécute rien. Les scripts restent
+// limités à 'self'.
+func (u *ui) index(w http.ResponseWriter, r *http.Request) {
+	b, err := webFS.ReadFile("web/index.html")
+	if err != nil {
+		http.Error(w, "page absente", http.StatusInternalServerError)
+		return
+	}
+	nonce := randomHex(16)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'nonce-"+nonce+"'; style-src-attr 'unsafe-inline'; connect-src 'self'; img-src 'self' blob:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(strings.Replace(string(b), "{{NONCE}}", nonce, 1)))
+}
+
+func cacheable(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
 		h.ServeHTTP(w, r)
 	})
 }

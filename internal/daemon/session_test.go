@@ -1,13 +1,16 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -20,6 +23,7 @@ import (
 
 	"preview/internal/daemonconf"
 	"preview/internal/publish"
+	"preview/internal/shell"
 	"preview/internal/store"
 )
 
@@ -286,6 +290,26 @@ func TestUIHarness(t *testing.T) {
 	base := "127-0-0-1.nip.io"
 	px, u, stop := mountUI(t, db, "127.0.0.1", base, port, "127.0.0.0/8")
 	defer stop()
+	// Shell : un vrai serveur tmux, détaché, qui survit au redémarrage du
+	// harnais comme l'unité systemd survit à celui du daemon. session.mjs
+	// l'arrête à la fin.
+	if _, err := exec.LookPath("tmux"); err == nil {
+		hd := filepath.Dir(db)
+		u.d.term = &shell.Tmux{Bin: "tmux", Sock: filepath.Join(hd, "tmux", "s"), Conf: filepath.Join(hd, "tmux", "c"), Home: hd,
+			StartServer: func(_ context.Context, argv []string) error {
+				c := exec.Command(argv[0], argv[1:]...)
+				c.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + hd, "LANG=C.UTF-8", "SHELL=/bin/bash"}
+				c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+				if err := c.Start(); err != nil {
+					return err
+				}
+				go c.Wait()
+				return nil
+			}}
+		if err := u.d.term.Ensure(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Journal de ce que l'interface a reçu et répondu, pour vérifier côté serveur.
 	type hit struct {
 		Method, Path, Origin, Site string
@@ -356,6 +380,11 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   await t("image", () => new Promise((res) => { const i = new Image(); i.onload = () => res("chargée"); i.onerror = () => res("refusée"); i.src = UI + "/api/sessions"; }));
   await t("script_sans_cors", () => new Promise((res) => { const s = document.createElement("script"); s.onload = () => res("chargé"); s.onerror = () => res("refusé"); s.src = UI + "/api/previews"; document.body.append(s); }));
   await t("fetch_entete", async () => (await fetch(UI + "/api/sessions", { credentials: "include", headers: { "X-Preview-UI": "1" } })).status);
+  // Le shell : ouvrir un onglet, obtenir un ticket, ouvrir le WebSocket.
+  await t("shell_onglet", async () => { await fetch(UI + "/api/shell", { method: "POST", mode: "no-cors", credentials: "include", body: "{}" }); return "envoyée"; });
+  await t("shell_ticket", async () => (await fetch(UI + "/api/shell/s1/ticket", { method: "POST", credentials: "include", headers: { "X-Preview-UI": "1" } })).status);
+  await t("shell_liste", async () => { const r = await fetch(UI + "/api/shell", { credentials: "include" }); return r.status + " " + (await r.text()).slice(0, 40); });
+  await t("shell_ws", () => new Promise((res) => { const w = new WebSocket(UI.replace("http", "ws") + "/api/shell/s1/ws?ticket=" + "ab".repeat(32)); w.onopen = () => res("ouvert"); w.onerror = () => res("refusé"); setTimeout(() => res("délai"), 3000); }));
   await wait(200);
   window.__out = out; document.title = "fini";
 })();
@@ -368,6 +397,17 @@ type statusRecorder struct {
 }
 
 func (s *statusRecorder) WriteHeader(c int) { s.code = c; s.ResponseWriter.WriteHeader(c) }
+
+// Hijack : le WebSocket du shell reprend la connexion.
+func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := s.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("pas de Hijacker")
+	}
+	s.code = http.StatusSwitchingProtocols
+	return h.Hijack()
+}
+
 func (s *statusRecorder) Flush() {
 	if f, ok := s.ResponseWriter.(http.Flusher); ok {
 		f.Flush()

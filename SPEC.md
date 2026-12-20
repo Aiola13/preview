@@ -272,8 +272,24 @@ Servie par le daemon sur localhost, publiée selon le mode choisi, et embarquée
 - La copie marche en http. Les captures se chargent par l'API authentifiée, jamais par une URL publique.
 - Connexion gardée 30 jours sur l'appareil. Page « Sessions ouvertes » (menu) : navigateur, IP WireGuard, dernière activité, expiration ; déconnexion d'une session à distance, ou de toutes les autres. Une session déconnectée perd aussitôt ses flux en cours (journal en direct).
 - Page « Accès WireGuard » (menu) : appareils, rôle, état, adresse, dernière connexion, expiration ; créer, renommer, désactiver, réactiver, révoquer. Chaque changement demande le mot de passe d'accès, jamais gardé. L'appareil de la page ne peut pas se couper lui-même. État du pare-feu de wg0, avec son activation à l'essai et sa confirmation.
+- Shell : panneau repliable en bas de l'accueil et du détail (voir « Shell »).
 - `tests/ui/ui.mjs` teste chaque état dans Chromium, ordinateur et mobile, avec une API simulée.
 - `tests/ui/session.mjs` sert l'interface derrière le vrai proxy, avec une preview hostile ouverte dans le même navigateur : fetch, formulaire, image, script, WebSocket vers l'API, tous refusés côté serveur, cookie jamais transmis à la preview ; la session survit à la fermeture du navigateur et au redémarrage du daemon.
+
+## Shell
+
+Un terminal dans l'interface, réservé aux administrateurs : celui de l'utilisateur dev, sans sudo.
+
+- **Panneau.** Replié, une barre « Shell » en bas de l'accueil et du détail d'une preview, avec le nombre d'onglets ; Ctrl+` l'ouvre et le replie. Ouvert, un tiroir en bas de l'écran (agrandissable) sur ordinateur, tout l'écran visible sur téléphone, clavier compris.
+- **Onglets.** Un onglet est une session tmux. Le bouton « + » en ouvre un dans le dossier personnel ou dans le worktree d'une preview connue ; le menu d'une preview propose « Ouvrir un shell ici ». Aucun autre chemin n'est accepté. 12 onglets au plus. Fermer un onglet (confirmé) arrête ce qui y tourne ; `exit` le ferme aussi.
+- **Téléphone.** Une rangée de touches : Ctrl (pour la touche suivante), Échap, Tab, les quatre flèches, et Maj+PgPréc/PgSuiv pour remonter dans l'historique de tmux.
+- **Persistance.** Le serveur tmux tourne dans sa propre unité systemd de dev (`preview-shell.service`), lancée par le daemon, hors de son cgroup, de son `/tmp` privé et de son environnement. Fermer le navigateur détache ; redémarrer le daemon aussi. On retrouve le même bash, son écran et son état.
+- **xterm.js** (licence MIT) est embarqué dans le binaire, en version fixée (`deploy/xterm/`, mise à jour par `deploy/xterm/update.sh`), chargé à la première ouverture.
+- **Connexion.** Ouvrir le terminal demande un ticket à usage unique, valable 30 s, obtenu par l'API (cookie de session et en-tête `X-Preview-UI`, ou jeton) et lié à l'onglet, à l'IP de l'appareil et à sa session. Le WebSocket vérifie en plus l'`Origin` exact et le cookie de la même session. Une session fermée (déconnexion à distance, accès désactivé ou révoqué) coupe le terminal aussitôt ; l'onglet continue.
+- **Journaux.** Rien de ce qui passe dans le terminal n'est écrit par le daemon, par systemd ou par tmux : seules l'ouverture et la fermeture d'un onglet sont journalisées. L'historique de bash (`~/.bash_history`) reste celui de dev.
+- **Limite.** Ce shell a les droits de dev, comme les agents : tout process de dev peut lire un onglet (`tmux capture-pane`). N'y tape aucun secret.
+- **CSP.** La page d'accueil porte un nonce tiré à chaque chargement : xterm.js crée ses balises `<style>`, qui ne passent que si elles le portent. Il pose aussi des couleurs par l'attribut `style` (`style-src-attr 'unsafe-inline'`, qui n'exécute rien). Les scripts restent limités à `'self'`.
+- Installation : `sudo deploy/install.sh shell` (tmux seul).
 
 ## Partage public
 
@@ -342,7 +358,7 @@ Reste joignable : Internet, pour installer les dépendances et appeler des API p
   - Un cookie ne distingue pas les ports : si l'interface est servie par IP et port (`addressing: port`), pas de cookie. Elle demande alors son propre nom d'hôte, et chaque onglet se connecte par un jeton gardé en mémoire.
   - Le listener local (`127.0.0.1:<ui_port>`, pour la CLI et les tests) ne connaît pas l'IP de l'appareil : jeton seulement, cookie ignoré.
 - Un invité WireGuard ne joint ni l'interface, ni SSH, ni une preview qu'il n'a pas lancée (pare-feu de wg0 et proxy, voir « Accès »). Une session de l'interface tombe dès que l'accès qui tient son IP est désactivé, révoqué ou remplacé.
-- L'interface n'accepte aucune commande libre : seulement les actions prévues, sur des previews connues.
+- L'interface n'accepte aucune commande libre : seulement les actions prévues, sur des previews connues. Seule exception : le shell (voir « Shell »), réservé aux administrateurs, qui tourne avec l'utilisateur dev, sans sudo. Une page de preview ne peut ni l'ouvrir ni s'y attacher.
 - Le code d'un invité ne s'exécute que dans un conteneur verrouillé : ni hook git, ni build, ni application hors conteneur.
 - `output` ne peut pas désigner un fichier hors du worktree, y compris par lien symbolique.
 - Aucun secret de production sur ce VPS.
@@ -413,10 +429,13 @@ Arrête-toi à la fin de chaque étape et montre ce qui fonctionne.
 - [ ] Un invité, connecté par l'IP publique comme un téléphone, ne joint que ses propres previews : ni celle d'un autre, ni l'interface (même avec un en-tête `X-Forwarded-For`), ni SSH, ni un autre port. Un accès révoqué est coupé tout de suite, connexion ouverte comprise.
 - [ ] Sans confirmation, le pare-feu de wg0 et les invités sont retirés au bout de 3 minutes ; l'accès des administrateurs et SSH ne sont jamais coupés.
 - [ ] Deux étudiants poussent chacun un projet par git : chacun joint sa preview, ni celle de l'autre, ni le dépôt de l'autre, ni l'interface. Depuis son conteneur, un étudiant ne joint ni le proxy WireGuard, ni le VPS, ni les métadonnées. Révoqué, il est coupé et tout ce qui est à lui est effacé ; les autres ne perdent rien.
+- [ ] Le shell s'ouvre depuis l'accueil, dans le dossier d'une preview si demandé, et s'utilise au téléphone (Ctrl, Échap, Tab, flèches). Il survit à la fermeture du navigateur et au redémarrage du daemon (même bash, même écran). Une page de preview ne peut ni l'ouvrir, ni obtenir de ticket, ni ouvrir son WebSocket ; un invité ne le joint pas ; une session fermée le coupe tout de suite. Rien de ce qui est tapé n'apparaît dans un journal.
 - [ ] dev ne crée aucun accès sans le mot de passe, ne lit ni son hash ni l'état du service, et ne peut remplacer aucun binaire lancé par systemd. Aucune clé privée d'appareil n'est écrite.
 
 Test de bout en bout du partage, par le vrai lien Cloudflare : `tests/share/e2e.sh` (une dizaine de minutes).
 
 Accès : `tests/access/lab.sh` (vrai WireGuard, vrai pare-feu et vrai retour arrière, dans des espaces réseau isolés, sans toucher au VPS) et `tests/access/e2e.sh` (de vrais appareils par l'IP publique, à travers le vrai pare-feu et le vrai proxy).
+
+Shell : `tests/shell/e2e.sh` (le vrai serveur tmux, un vrai redémarrage du daemon, journaux, droits de dev), `tests/ui/shell.mjs` (le panneau dans Chromium, et une page de preview contre le vrai daemon) et `tests/ui/session.mjs` (vrai navigateur connecté, vrai tmux, preview hostile, fermeture du navigateur et redémarrage).
 
 Étudiants : `tests/students/e2e.sh` (deux vrais invités par l'IP publique, vrai `git push`, vrais conteneurs, révocation) et `tests/ui/etudiant.mjs` (la page étudiant dans Chromium).

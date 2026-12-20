@@ -5,7 +5,8 @@
 // HttpOnly de 30 jours, lié à l'IP de l'appareil, que le script ne voit pas
 // (S.token vaut alors COOKIE). Sur le listener local, un jeton gardé seulement
 // en mémoire, envoyé dans l'en-tête Authorization. Rien d'autre n'est stocké
-// dans le navigateur que le thème choisi.
+// dans le navigateur que le thème choisi et l'état du shell (panneau ouvert,
+// onglet choisi : shell.js).
 (function () {
   const COOKIE = "cookie";
   const S = {
@@ -100,6 +101,11 @@
     devices: "M3 5h13v10H3zM1 19h17M19 9h4v11h-4zM20.5 17.5h1",
     key: "M14.5 9.5a4.5 4.5 0 1 1-1.3-3.2 4.5 4.5 0 0 1 1.3 3.2ZM13.2 12.7 21 20.5M17.5 17l2-2M15.5 15l1.5-1.5",
     plus: "M12 5v14M5 12h14",
+    terminal: "M4 5h16v14H4zM8 10l3 2.5L8 15M13 15h4",
+    chevup: "M6 15l6-6 6 6",
+    chevdown: "M6 9l6 6 6-6",
+    maximize: "M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5",
+    minimize: "M3 8h5V3M21 8h-5V3M3 16h5v5M21 16h-5v5",
     shield: "M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z",
   };
   function icon(name, size) {
@@ -491,6 +497,8 @@
     input.focus();
   }
   document.addEventListener("keydown", (e) => {
+    // Dans le shell, Ctrl+K reste au terminal (effacer la fin de la ligne).
+    if (e.target && e.target.closest && e.target.closest("#shell")) return;
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); palette(); }
   });
 
@@ -1115,6 +1123,7 @@
       p.url ? { icon: "copy", label: "Copier l'adresse", run: async () => { const ok = await copy(p.url); toast(ok ? "Adresse copiée" : "Copie impossible", !ok); } } : null,
       p.url ? { icon: "qr", label: "QR code pour le téléphone", run: () => qrDialog(p) } : null,
       { icon: "copy", label: "Copier le chemin du worktree", run: async () => { const ok = await copy(p.path); toast(ok ? "Chemin copié" : "Copie impossible", !ok); } },
+      shellUI ? { icon: "terminal", label: "Ouvrir un shell ici", run: () => shellUI.openIn(p.id) } : null,
       "-",
       { icon: "x", label: "Supprimer la preview…", danger: true, run: () => confirmDelete(p) },
     ].filter(Boolean);
@@ -1196,6 +1205,7 @@
     const top = logBox ? logBox.scrollTop : 0;
     const banner = view === "home" || view === "detail" ? shareBanner() : null;
     $("#main").replaceChildren(...[banner, ...content].filter(Boolean));
+    if (shellUI) shellUI.show(view === "home" || view === "detail");
     if (logBox) logBox.scrollTop = top;
     if (active) { const n = $("[data-k='" + CSS.escape(active) + "']"); if (n && n !== document.activeElement) n.focus({ preventScroll: true }); }
     const todo = S.list ? S.list.filter((x) => group(x) === "todo").length : 0;
@@ -1232,6 +1242,7 @@
     if (S.token) fetch("/api/logout", { method: "POST", headers: authHeaders() }).catch(() => {});
     S.token = null; S.sessions = null; S.access = null; S.list = null; S.loadError = null; S.offline = false; S.shares = []; S.sharePw.clear();
     stopLogs();
+    if (shellUI) shellUI.reset();
     clearTimeout(S.timer);
     for (const v of blobs.values()) if (typeof v === "string") URL.revokeObjectURL(v);
     blobs.clear();
@@ -1239,6 +1250,10 @@
     $$("dialog[open]").forEach((d) => d.close());
     render(true);
   }
+
+  // Shell (shell.js) : il reçoit les outils de la page.
+  const shellUI = window.PreviewShell ? window.PreviewShell.init({ api, el, icon, toast, menu, button, dialog,
+    previews: () => S.list || [], authLost: () => refresh() }) : null;
 
   // Au chargement : une session par cookie existe-t-elle déjà ?
   async function boot() {

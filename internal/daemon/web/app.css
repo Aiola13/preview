@@ -396,3 +396,68 @@ fieldset.field legend { font-weight: 600; font-size: .9375rem; padding: 0; margi
 /* Lien isolé dans une ligne de texte : cible de 44 px au doigt, sans changer la ligne. */
 @media (pointer: coarse), (max-width: 720px) { .tap-link { display: inline-flex; align-items: center; min-height: var(--tap); overflow-wrap: anywhere; } }
 .st-group { margin-top: 28px; }
+
+/* ---- shell : panneau repliable en bas de l'accueil et du détail ---- */
+.shell { --sh-bg: #ffffff; --sh-bar: 52px; position: fixed; left: 0; right: 0; bottom: 0; z-index: 25; background: var(--surface);
+  border-top: 1px solid var(--line); box-shadow: 0 -6px 24px rgba(28,29,32,.06); display: flex; flex-direction: column;
+  padding-bottom: env(safe-area-inset-bottom); }
+:root[data-theme=dark] .shell { --sh-bg: #0f1012; }
+@media (prefers-color-scheme: dark) { :root[data-theme=auto] .shell { --sh-bg: #0f1012; } }
+html.sh-on body { padding-bottom: calc(var(--sh-bar, 52px) + 28px); }
+html.sh-on .toasts { bottom: 76px; }
+.sh-bar { display: flex; align-items: center; gap: 4px; min-height: var(--sh-bar); padding: 4px 8px; flex: none; }
+.sh-toggle { font-weight: 650; gap: 8px; padding: 0 10px; }
+.sh-toggle .count { font-weight: 550; color: var(--muted); }
+.shell.is-open .sh-toggle .icon:last-child { display: none; }
+.sh-tabs { flex: 1; min-width: 0; display: flex; gap: 2px; overflow-x: auto; scrollbar-width: thin; align-items: center; }
+.sh-tab { display: flex; align-items: center; flex: none; border-radius: 8px; position: relative; }
+.sh-tab.is-sel { background: var(--sunk); }
+.sh-tab.is-sel::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: 0; height: 2px; border-radius: 2px; background: var(--accent); }
+.sh-tab-btn { border: 0; background: none; font: inherit; font-size: .875rem; color: var(--muted); min-height: var(--tap); padding: 0 2px 0 12px;
+  cursor: pointer; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: 8px; }
+.sh-tab-btn span { overflow: hidden; text-overflow: ellipsis; }
+.sh-tab.is-sel .sh-tab-btn { color: var(--text); font-weight: 600; }
+.sh-tab-btn:hover { color: var(--text); }
+.sh-tab-x { border: 0; background: none; color: var(--muted); width: 30px; height: 30px; margin-right: 4px; border-radius: 6px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; }
+.sh-tab-x:hover { background: var(--line); color: var(--text); }
+.sh-new .menu { max-height: min(60vh, 420px); overflow-y: auto; }
+.sh-body { flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.sh-screen { flex: 1; min-height: 0; position: relative; background: var(--sh-bg); padding: 6px 4px 4px 10px; }
+.sh-term { height: 100%; }
+.sh-term .xterm { height: 100%; }
+/* xterm.css peint le fond de la zone de défilement en noir : même fond que le terminal. */
+.sh-term .xterm .xterm-viewport { background-color: var(--sh-bg); scrollbar-width: thin; }
+.sh-status { position: absolute; top: 10px; right: 14px; z-index: 5; margin: 0; padding: 4px 10px; border-radius: 8px; font-size: .8125rem;
+  background: var(--surface); color: var(--text); border: 1px solid var(--line); box-shadow: var(--shadow); }
+.sh-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+  padding: 16px; text-align: center; color: var(--muted); background: var(--surface); }
+.sh-empty p { margin: 0; max-width: 46ch; }
+.sh-empty .icon { color: var(--warn); }
+.sh-keys { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; flex: none; border-top: 1px solid var(--line); background: var(--surface); }
+.sh-key { flex: none; min-width: 44px; height: 44px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--bg);
+  color: var(--text); font: 600 .9375rem/1 ui-monospace, "SF Mono", Menlo, Consolas, monospace; cursor: pointer; touch-action: manipulation; }
+.sh-key:active { background: var(--sunk); }
+.sh-key[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+
+/* Ouvert : un tiroir en bas de l'écran ; agrandi : jusque sous l'en-tête. */
+.shell.is-open { height: max(300px, 46vh); }
+.shell.is-open.is-big { height: calc(100vh - 64px); height: calc(100dvh - 64px); }
+html.sh-opened body { padding-bottom: calc(max(300px, 46vh) + 24px); }
+html.sh-opened .toasts { bottom: calc(max(300px, 46vh) + 16px); }
+
+/* Téléphone : ouvert, il occupe tout l'écran visible, clavier compris. */
+@media (max-width: 720px) {
+  .shell { --sh-bar: 48px; }
+  .shell.is-open, .shell.is-open.is-big { top: var(--sh-vtop, 0); bottom: auto; height: var(--sh-vh, 100dvh); z-index: 40; border-top: 0; padding-bottom: 0; }
+  .sh-big { display: none; }
+  /* Ouvert : la place va aux onglets ; la flèche replie. */
+  .shell.is-open .sh-toggle { display: none; }
+  .shell.is-open .sh-bar { padding-left: 4px; }
+  .sh-screen { padding: 4px 2px 2px 6px; }
+  html.sh-opened body { overflow: hidden; }
+  html.sh-opened .toasts { bottom: auto; top: 56px; }
+}
+@media (pointer: coarse) {
+  .sh-tab-x { width: 44px; height: 44px; margin-right: 0; }
+}

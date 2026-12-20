@@ -1,6 +1,7 @@
 // Connexion persistante, dans Chromium, contre l'interface servie par le vrai
-// proxy (TestUIHarness) : une page de preview hostile ne peut rien faire ;
-// la session survit à la fermeture du navigateur et au redémarrage du daemon.
+// proxy (TestUIHarness) : une page de preview hostile ne peut rien faire,
+// ni sur l'API ni sur le shell ; la session et le shell (vrai tmux) survivent
+// à la fermeture du navigateur et au redémarrage du daemon.
 //
 //   node tests/ui/session.mjs
 import { createRequire } from "node:module";
@@ -49,6 +50,18 @@ try {
   ok(await page.isVisible("main h1:has-text('Previews')"), "interface ouverte");
   ok(!(await page.evaluate(() => document.cookie.includes("preview_session"))), "cookie illisible par le script de l'interface");
 
+  console.log("== shell");
+  const screen = (p) => p.evaluate(() => { const r = document.querySelector(".sh-term .xterm-rows"); return r ? r.textContent : ""; });
+  const until = async (p, f, ms = 8000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await f()) return true; await p.waitForTimeout(100); } return false; };
+  await page.click("#shell .sh-toggle");
+  ok(await until(page, async () => (await screen(page)).includes("$")), "shell ouvert : invite de bash");
+  await page.click(".sh-term");
+  await page.keyboard.type(" echo bonjour-$((6*7)); export GARDE=oui");
+  await page.keyboard.press("Enter");
+  ok(await until(page, async () => (await screen(page)).includes("bonjour-42")), "commande exécutée dans le vrai tmux");
+  const tabs = async (p) => (await p.$$("#shell [role=tab]")).length;
+  ok(await tabs(page) === 1, "un onglet");
+
   console.log("== une page de preview, dans le même navigateur");
   const evil = await ctx.newPage();
   await evil.goto(EVIL + "/");
@@ -62,6 +75,9 @@ try {
   ok(out.websocket !== "ouvert", "WebSocket vers l'interface : " + out.websocket);
   ok(out.image === "refusée", "API chargée comme image : " + out.image);
   ok(out.script_sans_cors !== "chargé", "API chargée comme script : " + out.script_sans_cors);
+  ok(out.shell_ticket !== 200, "ticket du shell : refusé (" + out.shell_ticket + ")");
+  ok(!String(out.shell_liste).startsWith("200"), "liste des onglets : refusée (" + out.shell_liste + ")");
+  ok(out.shell_ws !== "ouvert", "WebSocket du shell : " + out.shell_ws);
   const sent = await evil.evaluate(async () => (await fetch("/cookies")).json());
   ok(Array.isArray(sent) && sent.length > 0 && sent.every((x) => !x.includes("preview_session")), "le proxy n'a jamais transmis le cookie à la preview (" + sent.length + " requêtes)");
   // Côté serveur : tout ce qui est arrivé à l'interface depuis la preview a été refusé.
@@ -77,6 +93,9 @@ try {
   await page.goto(UI + "/#/sessions");
   await page.waitForTimeout(800);
   ok((await page.$$("li.sess")).length === 1, "la session est intacte");
+  await page.goto(UI + "/");
+  ok(await until(page, async () => (await screen(page)).includes("bonjour-42")), "shell intact après l'attaque");
+  ok(await tabs(page) === 1, "aucun onglet ouvert par la preview");
 
   console.log("== fermeture du navigateur");
   const state = await ctx.storageState();
@@ -86,6 +105,7 @@ try {
   await page.goto(UI + "/");
   await page.waitForTimeout(800);
   ok(await page.isVisible("main h1:has-text('Previews')") && !(await page.isVisible("#pw")), "toujours connecté à la réouverture");
+  ok(await until(page, async () => (await screen(page)).includes("bonjour-42")), "shell : même onglet, même écran à la réouverture");
 
   console.log("== redémarrage du daemon");
   await d.stop();
@@ -93,6 +113,11 @@ try {
   await page.reload();
   await page.waitForTimeout(800);
   ok(await page.isVisible("main h1:has-text('Previews')") && !(await page.isVisible("#pw")), "toujours connecté après le redémarrage");
+  ok(await until(page, async () => (await screen(page)).includes("bonjour-42")), "shell : écran gardé après le redémarrage");
+  await page.click(".sh-term");
+  await page.keyboard.type(" echo garde=$GARDE");
+  await page.keyboard.press("Enter");
+  ok(await until(page, async () => (await screen(page)).includes("garde=oui")), "shell : même bash, état gardé après le redémarrage");
 
   console.log("== déconnexion");
   await page.click("[data-k=menu-top]");
@@ -102,10 +127,12 @@ try {
   await page.waitForTimeout(800);
   ok(await page.isVisible("#pw"), "déconnecté, même après rechargement");
   ok(!(await ctx.cookies()).some((x) => x.name === "preview_session"), "cookie effacé");
+  ok(!(await page.isVisible("#shell")) && !(await page.isVisible(".sh-term")), "shell fermé avec la session");
   await ctx.close();
 } finally {
   await browser.close();
   await d.stop();
+  try { execFileSync("tmux", ["-S", join(dir, "tmux", "s"), "kill-server"], { stdio: "ignore" }); } catch (e) { /* pas de serveur */ }
   rmSync(dir, { recursive: true, force: true });
 }
 console.log(`\n${checks} vérifications, ${problems.length} problème(s)`);
