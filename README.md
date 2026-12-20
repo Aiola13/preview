@@ -5,20 +5,61 @@ web, un fichier à télécharger pour un projet compilé.
 
 ## Installer
 
-En root, depuis le dépôt (qui doit appartenir à `dev`) :
+Sur un serveur Debian ou Ubuntu (arm64 ou amd64), avec systemd :
 
-    deploy/install.sh all            # WireGuard, Podman, Go, build, config, service, check
-    deploy/install.sh wg-add pc      # un fichier .conf par appareil
-    deploy/install.sh check          # vérifie tout, sans rien modifier
+```bash
+curl -fsSL https://raw.githubusercontent.com/Aiola13/preview/main/install.sh | sudo bash
+```
+
+La commande télécharge la dernière version publiée (binaires précompilés),
+vérifie sa somme SHA-256, puis lance l'installation guidée. Celle-ci montre ce
+qu'elle va faire et demande confirmation, puis :
+
+1. installe WireGuard, Podman sans root, Chromium, tmux et cloudflared, crée
+   l'utilisateur `dev` (sans sudo) et les services ;
+2. demande le mot de passe de l'interface ;
+3. crée ton premier appareil WireGuard, affiche son QR code, et attend qu'il se
+   connecte ;
+4. demande le mot de passe d'accès, et pose le pare-feu de `wg0` à l'essai :
+   confirme-le depuis la page Accès dans les 3 minutes, sinon il se retire seul.
+
+Rien n'écoute sur l'IP publique, sauf SSH et WireGuard (`51820/udp`, à ouvrir
+dans le pare-feu de l'hébergeur s'il en a un). Derrière un NAT, donne l'adresse
+publique : `… | sudo PREVIEW_ENDPOINT=mon.serveur.example bash`.
+
+Relancée, la même commande met à jour, sans rien redemander. Pour lire le
+script avant de le lancer :
+
+```bash
+curl -fsSLo install.sh https://raw.githubusercontent.com/Aiola13/preview/main/install.sh
+less install.sh && sudo bash install.sh
+```
+
+Les archives portent une attestation de provenance GitHub :
+`gh attestation verify preview-linux-arm64.tar.gz --repo Aiola13/preview`.
+
+Ensuite, tout passe par `preview-install` (c'est `deploy/install.sh`) :
+
+    sudo preview-install wg-add pc      # un autre appareil (.conf dans ~/wireguard-clients)
+    sudo preview-install check          # vérifie tout, sans rien modifier
+    sudo preview-install                # liste les commandes
+
+### Depuis les sources
+
+En root, depuis un clone du dépôt qui appartient à `dev` : `deploy/install.sh
+setup` (ou `all`, sans questions). Go est installé pour `dev` et le code est
+compilé sur place. Après une modification : `deploy/install.sh build`.
 
 Chaque commande est relançable sans casse : les clés WireGuard, la config et
 les previews en cours ne bougent pas, et le service n'est relancé que si le
-binaire ou l'unité ont changé. `deploy/install.sh` sans argument liste les
-commandes. `harden` coupe LLMNR et mDNS (non lancé par défaut).
+binaire ou l'unité ont changé. `harden` coupe LLMNR et mDNS (non lancé par
+défaut).
 
-Puis, en tant que `dev`, le mot de passe de l'interface : `preview password`.
+### Publier une version
 
-Après une modification du code : `deploy/install.sh build`.
+`git tag v0.2.0 && git push origin v0.2.0` : le workflow `release` compile pour
+arm64 et amd64 (`deploy/release.sh`), et publie les archives, `SHA256SUMS` et
+leur attestation.
 
 ## Utilisation
 

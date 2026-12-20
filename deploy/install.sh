@@ -3,12 +3,21 @@
 # Chaque commande est relançable sans casse : elle ne refait que ce qui manque
 # et ne touche ni aux clés WireGuard ni aux previews en cours.
 #
+# Installation en une ligne (Debian ou Ubuntu, la dernière version publiée) :
+#   curl -fsSL https://raw.githubusercontent.com/Aiola13/preview/main/install.sh | sudo bash
+# Elle pose les fichiers dans /usr/local/share/preview, puis lance setup.
+# Ensuite, ce script est aussi la commande preview-install.
+#
+#   sudo deploy/install.sh setup             installation guidée : all, mots de passe, premier
+#                                            appareil (QR code), pare-feu de wg0 à l'essai
 #   sudo deploy/install.sh all [--harden]    tout, dans l'ordre ci-dessous, puis check
 #   sudo deploy/install.sh wg-setup          utilisateur dev, WireGuard (wg0, 10.77.0.1/24, 51820/udp)
 #   sudo deploy/install.sh podman            Podman sans root pour les builds artifact
-#   sudo deploy/install.sh go                Go pour dev, dans ~/.local/go (somme SHA-256 vérifiée)
-#   sudo deploy/install.sh build             compile en tant que dev ; daemon et preview-access installés
-#                                            en root (/usr/local/lib/preview, /usr/local/sbin), CLI dans ~/.local/bin
+#   sudo deploy/install.sh go                Go pour dev, dans ~/.local/go (somme SHA-256 vérifiée) ;
+#                                            inutile avec une version publiée
+#   sudo deploy/install.sh build             compile en tant que dev (ou prend les binaires d'une version
+#                                            publiée) ; daemon et preview-access installés en root
+#                                            (/usr/local/lib/preview, /usr/local/sbin), CLI dans ~/.local/bin
 #   sudo deploy/install.sh config            config du daemon par défaut, si absente
 #   sudo deploy/install.sh daemon            linger pour dev et service systemd preview
 #   sudo deploy/install.sh playwright        Chromium (paquet Debian) et Playwright pour preview check
@@ -29,6 +38,9 @@
 #
 # Les fichiers clients vont dans le dossier de l'utilisateur SSH : $CLIENT_USER,
 # par défaut celui qui a lancé sudo, sinon root.
+#
+# Adresse publique donnée aux appareils WireGuard : PREVIEW_ENDPOINT=<nom ou IP>
+# si elle ne se devine pas (VPS derrière un NAT). Gardée dans /etc/preview/endpoint.
 set -euo pipefail
 
 WG_IF=wg0
@@ -36,7 +48,7 @@ WG_DIR=/etc/wireguard
 WG_CONF=$WG_DIR/$WG_IF.conf
 WG_NET=10.77.0
 WG_PORT=51820
-ENDPOINT_HOST=vps.example.org
+ENDPOINT_FILE=/etc/preview/endpoint
 CLIENT_USER=${CLIENT_USER:-${SUDO_USER:-root}}
 DEV_USER=dev
 GO_VERSION=1.27.5
@@ -46,8 +58,25 @@ DAEMON_BIN=/usr/local/lib/preview/preview
 ACCESS_BIN=/usr/local/sbin/preview-access
 ACCESS_UNIT=/etc/systemd/system/preview-access.service
 REPO=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+# Version publiée : binaires déjà compilés, pas de sources.
+RELEASE=0
+if [ -x "$REPO/bin/preview" ] && [ -x "$REPO/bin/preview-access" ] && [ ! -f "$REPO/go.mod" ]; then RELEASE=1; fi
 
 die() { echo "erreur : $*" >&2; exit 1; }
+
+# apt_install : installe des paquets Debian sans noyer l'écran ; le détail va
+# dans /var/log/preview-install-apt.log, et s'affiche si apt échoue.
+APT_LOG=/var/log/preview-install-apt.log
+apt_install() {
+  local pkgs="$*"
+  echo "paquets : $pkgs"
+  if ! { [ -n "${APT_UPDATED:-}" ] || apt-get update -q; } >>"$APT_LOG" 2>&1 ||
+     ! DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends -o Dpkg::Use-Pty=0 "$@" >>"$APT_LOG" 2>&1; then
+    tail -n 20 "$APT_LOG" >&2
+    die "apt-get a échoué ($APT_LOG)"
+  fi
+  APT_UPDATED=1
+}
 
 [ "$(id -u)" -eq 0 ] || die "à lancer avec sudo"
 
@@ -85,12 +114,58 @@ as_dev() {
     PATH="$home/.local/go/bin:$home/.local/node/bin:$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@")
 }
 
+# endpoint : l'adresse publique du VPS, celle que les appareils WireGuard
+# appellent. Dans l'ordre : PREVIEW_ENDPOINT, celle déjà choisie, celle du
+# service d'accès d'une installation plus ancienne, l'IP publique de la route
+# par défaut. Gardée une fois trouvée : elle ne change plus d'elle-même.
+endpoint() {
+  local e=${PREVIEW_ENDPOINT:-}
+  if [ -z "$e" ] && [ -s "$ENDPOINT_FILE" ]; then cat "$ENDPOINT_FILE"; return; fi
+  [ -n "$e" ] || e=$(sed -n 's/.* --endpoint \([^ ]*\):[0-9]* .*/\1/p' "$ACCESS_UNIT" 2>/dev/null || true)
+  if [ -z "$e" ]; then
+    e=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+    case "$e" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|"")
+      die "adresse publique introuvable (VPS derrière un NAT ?) : relance avec PREVIEW_ENDPOINT=<nom ou IP publique>" ;;
+    esac
+  fi
+  [[ $e =~ ^[A-Za-z0-9.-]{1,253}$ ]] || die "adresse publique invalide : '$e'"
+  if [ "$(cat "$ENDPOINT_FILE" 2>/dev/null)" != "$e" ]; then
+    install -d -m 700 "$(dirname "$ENDPOINT_FILE")"
+    printf '%s\n' "$e" > "$ENDPOINT_FILE"
+    chmod 644 "$ENDPOINT_FILE"
+  fi
+  echo "$e"
+}
+
+# dev_session : le gestionnaire systemd de dev, qui tourne sans session ouverte
+# (linger) : les previews (systemd-run --user) survivent à la déconnexion et
+# redémarrent avec le VPS. Podman sans root et systemd-run --user ont besoin de
+# /run/user/<uid> et du bus D-Bus de session, absent par défaut sur Debian.
+dev_session() {
+  need_dev
+  local uid i
+  uid=$(id -u "$DEV_USER")
+  if ! dpkg-query -W -f='${Status}' dbus-user-session 2>/dev/null | grep -q "ok installed"; then
+    apt_install dbus-user-session
+  fi
+  loginctl enable-linger "$DEV_USER"
+  for i in $(seq 1 50); do
+    [ -d "/run/user/$uid/systemd" ] && break
+    sleep 0.2
+  done
+  # Démarre le socket du bus si le gestionnaire de dev tournait avant l'installation du paquet.
+  runuser -u "$DEV_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user start dbus.socket || true
+  for i in $(seq 1 50); do
+    [ -S "/run/user/$uid/bus" ] && break
+    sleep 0.2
+  done
+  [ -S "/run/user/$uid/bus" ] || die "le bus utilisateur de $DEV_USER n'est pas disponible"
+}
+
 need_dev() { id "$DEV_USER" >/dev/null 2>&1 || die "l'utilisateur $DEV_USER n'existe pas : lance d'abord wg-setup"; }
 
 cmd_wg_setup() {
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -q
-  apt-get install -y -q --no-install-recommends wireguard-tools qrencode git
+  apt_install wireguard-tools qrencode git
 
   # Utilisateur des previews, sans sudo ni groupe docker.
   if ! id "$DEV_USER" >/dev/null 2>&1; then
@@ -122,6 +197,7 @@ EOF
 
   systemctl enable --now "wg-quick@$WG_IF"
   echo "wg0 actif : $WG_NET.1, port $WG_PORT/udp, clé publique $(server_pubkey)"
+  echo "adresse publique donnée aux appareils : $(endpoint)"
 }
 
 wg_add_direct() {
@@ -139,7 +215,8 @@ wg_add_direct() {
   done
   [ -n "$ip" ] || die "plus d'adresse libre dans $WG_NET.0/24"
 
-  local priv pub psk spub
+  local priv pub psk spub ep
+  ep=$(endpoint)
   priv=$(wg genkey)
   pub=$(wg pubkey <<<"$priv")
   psk=$(wg genpsk)
@@ -158,7 +235,7 @@ Address = $ip/32
 [Peer]
 PublicKey = $spub
 PresharedKey = $psk
-Endpoint = $ENDPOINT_HOST:$WG_PORT
+Endpoint = $ep:$WG_PORT
 AllowedIPs = $WG_NET.1/32
 PersistentKeepalive = 25
 EOF
@@ -261,8 +338,7 @@ cmd_wg_list() {
 # n'est pas activé : son fichier commence par « flush ruleset ».
 cmd_access_deps() {
   if ! command -v nft >/dev/null; then
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nftables
+    apt_install nftables
   fi
   if systemctl is-enabled --quiet nftables.service 2>/dev/null; then
     echo "attention : nftables.service est activé ; son « flush ruleset » au démarrage retirerait le pare-feu de wg0 jusqu'au lancement de preview-access"
@@ -293,8 +369,9 @@ cmd_access() {
   # Copie de wg0.conf avant que le service ne le gère, une seule fois.
   [ -f "$WG_CONF.avant-preview-access" ] || install -m 600 "$WG_CONF" "$WG_CONF.avant-preview-access"
 
-  local tmp uid
+  local tmp uid ep
   uid=$(id -u "$DEV_USER")
+  ep=$(endpoint)
   tmp=$(mktemp)
   cat > "$tmp" <<EOF
 # Géré par preview/deploy/install.sh
@@ -304,7 +381,7 @@ Description=preview : accès WireGuard (service root)
 Before=wg-quick@$WG_IF.service preview.service
 
 [Service]
-ExecStart=$ACCESS_BIN serve --group $DEV_USER --endpoint $ENDPOINT_HOST:$WG_PORT --server-ip $WG_NET.1
+ExecStart=$ACCESS_BIN serve --group $DEV_USER --endpoint $ep:$WG_PORT --server-ip $WG_NET.1
 Restart=on-failure
 RestartSec=2
 UMask=0077
@@ -347,7 +424,7 @@ EOF
 Pare-feu de wg0 posé À L'ESSAI. Sans confirmation, il est retiré tout seul dans 3 minutes.
   1. Garde cette session SSH ouverte (SSH par l'IP publique n'est pas filtré).
   2. Depuis ton pc ou ton téléphone, par WireGuard, ouvre http://dev.${WG_NET//./-}-1.nip.io/#/acces
-  3. Si la page s'affiche, clique « Confirmer le pare-feu » (ou : sudo deploy/install.sh access-confirm).
+  3. Si la page s'affiche, clique « Confirmer le pare-feu » (ou : sudo $(install_cmd) access-confirm).
 EOF
 }
 
@@ -362,25 +439,7 @@ cmd_daemon() {
   bin=$DAEMON_BIN
   [ -x "$bin" ] || die "$bin absent : lance d'abord build"
 
-  # Le gestionnaire systemd de dev tourne sans session ouverte : les previews
-  # (systemd-run --user) survivent à la déconnexion et redémarrent avec le VPS.
-  # systemd-run --user a besoin du bus D-Bus de session, absent par défaut sur Debian.
-  if ! dpkg-query -W -f='${Status}' dbus-user-session 2>/dev/null | grep -q "ok installed"; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends dbus-user-session
-  fi
-  loginctl enable-linger "$DEV_USER"
-  local i
-  for i in $(seq 1 50); do
-    [ -d "/run/user/$uid/systemd" ] && break
-    sleep 0.2
-  done
-  # Démarre le socket du bus si le gestionnaire de dev tournait avant l'installation du paquet.
-  runuser -u "$DEV_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user start dbus.socket || true
-  for i in $(seq 1 50); do
-    [ -S "/run/user/$uid/bus" ] && break
-    sleep 0.2
-  done
-  [ -S "/run/user/$uid/bus" ] || die "le bus utilisateur de $DEV_USER n'est pas disponible"
+  dev_session
 
   tmp=$(mktemp)
   cat > "$tmp" <<EOF
@@ -429,8 +488,8 @@ EOF
 cmd_podman() {
   need_dev
   # Podman sans root. dev n'entre dans aucun groupe docker ou podman.
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-    podman crun passt uidmap catatonit
+  apt_install podman crun passt uidmap catatonit
+  dev_session
   # Plages d'UID et de GID pour les conteneurs de dev.
   grep -q "^$DEV_USER:" /etc/subuid || die "pas de plage subuid pour $DEV_USER"
   grep -q "^$DEV_USER:" /etc/subgid || die "pas de plage subgid pour $DEV_USER"
@@ -446,6 +505,7 @@ cmd_podman() {
 
 cmd_go() {
   need_dev
+  if [ $RELEASE = 1 ]; then echo "version publiée : binaires déjà compilés, Go inutile"; return 0; fi
   local home goroot arch file sum
   home=$(dev_home)
   goroot=$home/.local/go
@@ -479,6 +539,11 @@ cmd_build() {
   local out home
   home=$(dev_home)
   out=$home/.cache/preview-build
+  if [ $RELEASE = 1 ]; then
+    out=$REPO/bin
+    echo "version publiée $(cat "$REPO/VERSION" 2>/dev/null || echo '?')"
+    as_dev mkdir -p "$home/.local/bin"
+  else
   [ "$(stat -c %U "$REPO")" = "$DEV_USER" ] || die "$REPO doit appartenir à $DEV_USER"
   echo "compilation de $(as_dev git -C "$REPO" log -1 --format='%h %s' 2>/dev/null || echo '?')"
   if [ -n "$(as_dev git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
@@ -488,6 +553,7 @@ cmd_build() {
   as_dev sh -c "set -e; cd '$REPO'; mkdir -p '$out' ~/.local/bin
     CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o '$out/preview' ./cmd/preview
     CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o '$out/preview-access' ./cmd/preview-access"
+  fi
   # CLI de dev : une copie, que dev peut remplacer sans effet sur les services.
   local changed=""
   if ! cmp -s "$out/preview" "$home/.local/bin/preview"; then
@@ -557,8 +623,9 @@ EOF
 # avec l'utilisateur dev, sans sudo, dans une unité systemd de dev.
 cmd_shell() {
   if ! command -v tmux >/dev/null; then
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tmux
+    apt_install tmux
+    # Le daemon ne cherche tmux qu'au démarrage ; les previews continuent de tourner.
+    if systemctl is-active --quiet preview.service; then systemctl restart preview.service; echo "preview.service relancé pour le shell"; fi
   fi
   tmux -V
 }
@@ -569,8 +636,7 @@ cmd_shell() {
 # ~/.config/gh de dev, lisible par tout ce qui tourne en dev, agents compris.
 cmd_github() {
   if ! command -v gh >/dev/null; then
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gh
+    apt_install gh
   fi
   gh --version | head -1
 }
@@ -580,10 +646,12 @@ cmd_github() {
 cmd_playwright() {
   need_dev
   local pkgs="chromium-headless-shell fonts-liberation fonts-noto-color-emoji" missing="" p dir
+  # node et npm : ceux de dev s'il en a un (~/.local/node), sinon ceux de Debian.
+  as_dev sh -c 'command -v node && command -v npm' >/dev/null 2>&1 || pkgs="$pkgs nodejs npm"
   for p in $pkgs; do dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"; done
   if [ -n "$missing" ]; then
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $missing
+    # shellcheck disable=SC2086
+    apt_install $missing
   else
     echo "Chromium déjà installé"
   fi
@@ -622,8 +690,7 @@ cmd_cloudflared() {
   if ! cmp -s "$tmp" "$CF_SOURCES"; then install -m 644 "$tmp" "$CF_SOURCES"; echo "dépôt ajouté : $CF_SOURCES"; fi
   rm -f "$tmp"
   if ! dpkg -s cloudflared >/dev/null 2>&1; then
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends cloudflared
+    APT_UPDATED="" apt_install cloudflared
   fi
   # Un Quick Tunnel refuse de démarrer si une config globale existe ; preview n'en veut pas.
   [ ! -e /etc/cloudflared/config.yml ] || echo "attention : /etc/cloudflared/config.yml existe, les Quick Tunnels le refuseront"
@@ -655,12 +722,14 @@ cmd_check() {
   ko() { printf '  ÉCHEC   %s\n' "$*"; bad=1; }
   uid=$(id -u "$DEV_USER" 2>/dev/null) || { ko "utilisateur $DEV_USER absent"; return 1; }
   echo "Services"
-  for u in "wg-quick@$WG_IF" preview systemd-resolved; do
+  for u in "wg-quick@$WG_IF" preview; do
     if systemctl is-active --quiet "$u"; then ok "$u actif"; else ko "$u inactif"; fi
-    if [ "$u" != systemd-resolved ]; then
-      systemctl is-enabled --quiet "$u" && ok "$u lancé au démarrage" || ko "$u pas lancé au démarrage"
-    fi
+    systemctl is-enabled --quiet "$u" && ok "$u lancé au démarrage" || ko "$u pas lancé au démarrage"
   done
+  # systemd-resolved n'est pas sur toutes les images Debian : vérifié s'il est là.
+  if systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1; then
+    systemctl is-active --quiet systemd-resolved && ok "systemd-resolved actif" || ko "systemd-resolved installé mais inactif"
+  fi
   [ "$(loginctl show-user "$DEV_USER" -p Linger --value 2>/dev/null)" = yes ] && ok "linger pour $DEV_USER" || ko "linger absent pour $DEV_USER"
   id -nG "$DEV_USER" | grep -qwE 'sudo|docker|podman|wheel|adm' && ko "$DEV_USER est dans un groupe privilégié" || ok "$DEV_USER sans groupe privilégié"
 
@@ -671,7 +740,7 @@ cmd_check() {
   # Tout ce qui écoute ailleurs que sur localhost ou l'IP WireGuard.
   local public
   public=$(ss -tulnH | awk '{print $1, $5}' | grep -vE " (127\.|\[::1\]|$WG_NET\.1:|\[fe80)" |
-    grep -vE "^tcp .*:22$|^udp .*:$WG_PORT$|^udp .*:68$" | sort -u)
+    grep -vE "^tcp .*:22$|^udp .*:$WG_PORT$|^udp .*:68$" | sort -u || true)
   # LLMNR (5355, systemd-resolved) est laissé actif par choix : le groupe de
   # sécurité Scaleway doit le bloquer. harden le coupe.
   if echo "$public" | grep -q ":5355$"; then
@@ -730,24 +799,98 @@ cmd_check() {
   return $bad
 }
 
+# install_cmd : comment relancer ce script, selon l'installation.
+install_cmd() {
+  if [ "$(readlink -f /usr/local/sbin/preview-install 2>/dev/null)" = "$REPO/deploy/install.sh" ]; then echo preview-install
+  else echo "$REPO/deploy/install.sh"; fi
+}
+
+# ask : une question au clavier, avec une réponse par défaut.
+ask() {
+  local q=$1 def=${2:-} r
+  read -r -p "$q${def:+ [$def]} " r || true
+  echo "${r:-$def}"
+}
+
+# setup : l'installation guidée, de bout en bout. Relançable : ce qui est déjà
+# fait (mots de passe, appareils, pare-feu confirmé) n'est pas redemandé.
+cmd_setup() {
+  [ -t 0 ] && [ -t 1 ] || die "setup pose des questions : lance-le dans un terminal (ou utilise all)"
+  local ep
+  ep=$(endpoint)
+  cat <<EOF
+preview va installer, sur ce serveur :
+  - WireGuard (wg0, $WG_NET.1/24, $WG_PORT/udp) et l'utilisateur $DEV_USER, sans sudo
+  - Podman sans root, Chromium et Playwright, tmux, cloudflared (dépôt apt de Cloudflare)
+  - preview : le daemon (service preview), le service d'accès (preview-access) en root
+  - un pare-feu sur wg0 seulement, à l'essai : retiré tout seul s'il n'est pas confirmé
+Rien n'écoute sur l'IP publique, sauf SSH et WireGuard. SSH n'est jamais filtré.
+Adresse publique donnée aux appareils : $ep (PREVIEW_ENDPOINT pour la changer).
+Pense à ouvrir $WG_PORT/udp dans le pare-feu de ton hébergeur s'il en a un.
+EOF
+  case "$(ask "Continuer ? (o/n)" o)" in o|O|oui|y|yes) ;; *) die "annulé" ;; esac
+
+  install_steps
+
+  echo "== Mot de passe de l'interface"
+  if [ -f "$(dev_home)/.config/preview/ui-password" ]; then echo "déjà choisi"
+  else as_dev "$(dev_home)/.local/bin/preview" password; fi
+
+  echo "== Premier appareil"
+  if [ -n "$(wg show "$WG_IF" peers 2>/dev/null)" ]; then
+    echo "des appareils existent déjà : rien à ajouter (preview-install wg-add <nom> pour un autre)"
+  else
+    local name conf pub i hs
+    name=$(ask "Nom de ton premier appareil (a-z, 0-9, -) :" telephone)
+    cmd_wg_add "$name" admin
+    conf="$(client_dir)/$name.conf"
+    echo
+    echo "Importe ce QR code dans l'application WireGuard (ou copie $conf sur ton ordinateur) :"
+    qrencode -t ansiutf8 < "$conf"
+    echo "Puis active le tunnel. J'attends sa première connexion (Entrée pour passer)."
+    pub=$(sed -n 's/^PrivateKey = //p' "$conf" | wg pubkey)
+    for i in $(seq 1 300); do
+      hs=$(wg show "$WG_IF" latest-handshakes | awk -v k="$pub" '$1==k {print $2}')
+      if [ -n "$hs" ] && [ "$hs" != 0 ]; then echo "appareil $name connecté"; break; fi
+      if read -r -t 2 _; then break; fi
+    done
+  fi
+
+  echo "== Service d'accès et pare-feu de wg0"
+  cmd_access
+  echo "== Vérification"
+  cmd_check || true
+  cat <<EOF
+
+Installé. Depuis ton appareil connecté par WireGuard :
+  interface : http://dev.${WG_NET//./-}-1.nip.io/
+Pour relancer ou mettre à jour : la même commande d'installation, ou sudo $(install_cmd) setup.
+EOF
+}
+
 cmd_all() {
+  install_steps "${1:-}"
+  echo "== Vérification"; cmd_check
+}
+
+install_steps() {
   local harden=0
   [ "${1:-}" = --harden ] && harden=1
   echo "== WireGuard et utilisateur $DEV_USER"; cmd_wg_setup
   echo "== Podman";  cmd_podman
-  echo "== Go";      cmd_go
+  if [ $RELEASE = 0 ]; then echo "== Go"; cmd_go; fi
   echo "== preview"; cmd_build
   echo "== Config";  cmd_config
-  echo "== Service"; cmd_daemon
   echo "== Shell";   cmd_shell
+  echo "== Service"; cmd_daemon
   echo "== Playwright"; cmd_playwright
   echo "== cloudflared"; cmd_cloudflared
   if [ $harden = 1 ]; then echo "== LLMNR"; cmd_harden; fi
-  echo "== Vérification"; cmd_check
 }
 
 case "${1:-}" in
   all)       cmd_all "${2:-}" ;;
+  setup)     cmd_setup ;;
   go)        cmd_go ;;
   build)     cmd_build ;;
   config)    cmd_config ;;

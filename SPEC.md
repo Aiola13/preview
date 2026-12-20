@@ -5,7 +5,7 @@ Outil auto-hébergé, écrit en Go, qui transforme un worktree Git en quelque ch
 ## Contexte
 
 - VPS : Instance Scaleway vierge, aucune production dessus
-- Nom public du VPS : `<nom public du VPS>`
+- Nom public du VPS : celui que donne Scaleway (`<id>.pub.instances.scw.cloud`), jamais écrit dans le dépôt
 - Alias SSH : `vps`
 - Distribution : à lire dans `/etc/os-release`
 - Domaine des previews : `AUCUN` pour l'instant (sinon `dev.TONDOMAINE.com`)
@@ -36,7 +36,7 @@ Address = 10.77.0.2/32
 [Peer]
 PublicKey = <clé publique du serveur>
 PresharedKey = <clé partagée>
-Endpoint = <nom public du VPS>:51820
+Endpoint = <nom public ou IP du VPS>:51820
 AllowedIPs = 10.77.0.1/32
 PersistentKeepalive = 25
 ```
@@ -165,6 +165,8 @@ Le daemon est la source de vérité. Son état est stocké dans SQLite, avec un 
 **Process.** Chaque preview tourne dans une unité systemd utilisateur temporaire (`systemd-run --user`), avec une limite de mémoire. Les previews survivent ainsi à un redémarrage du daemon, et l'arrêt tue aussi les process enfants. Active `loginctl enable-linger` pour l'utilisateur `dev`.
 
 **Limites CPU.** Chaque unité a aussi une limite CPU (`cpu` dans `preview.yml`, en cœurs : 2 par défaut pour un projet web, 4 pour un build). Toutes les unités des previews, conteneurs de build compris, sont regroupées dans une tranche systemd utilisateur `preview.slice`, limitée ensemble à 6 cœurs sur 8, 24 Go de mémoire et 8192 process (`cpu_total`, `memory_total`, `tasks_total` dans la config du daemon). SSH, WireGuard, le daemon et les agents restent hors de cette tranche : ils répondent même quand toutes les previews saturent leur part.
+
+**Installation.** Une ligne, sur Debian ou Ubuntu : `curl -fsSL https://raw.githubusercontent.com/Aiola13/preview/main/install.sh | sudo bash`. Le script d'amorçage (`install.sh` à la racine, tout dans une fonction) télécharge la dernière version publiée sur GitHub, vérifie sa somme SHA-256, la pose dans `/usr/local/share/preview` (commande `preview-install`) et lance `deploy/install.sh setup`. setup montre le plan et demande confirmation, installe tout, demande les deux mots de passe, crée le premier appareil (QR code dans le terminal, attente de sa connexion), pose le pare-feu de wg0 à l'essai, puis vérifie. Relancée, la même commande met à jour sans rien redemander. L'adresse publique donnée aux appareils est devinée (IP de la route par défaut), forcée par `PREVIEW_ENDPOINT`, et gardée dans `/etc/preview/endpoint` : aucune valeur propre à une machine dans le dépôt. Les versions sont publiées par le workflow `release` à chaque tag `v*` : binaires arm64 et amd64 compilés par `deploy/release.sh`, `SHA256SUMS`, attestation de provenance GitHub. Depuis les sources, `deploy/install.sh` compile sur place.
 
 **Conteneurs.** Les builds `artifact` utilisent Podman sans root. N'ajoute pas l'utilisateur `dev` au groupe `docker` : cela équivaut à un accès root.
 
@@ -398,7 +400,7 @@ Le daemon fait chaque jour le nettoyage décrit ci-dessous. Par défaut, il le s
 2. Type `artifact` avec Podman.
 3. Publication en mode `wireguard`.
 4. Interface web.
-5. Script d'installation du VPS, relançable sans casse.
+5. Script d'installation du VPS, relançable sans casse ; installation en une ligne depuis une version publiée.
 6. `/preview`, bloc `AGENTS.md`, nettoyage automatique et arrêt des previews inactives.
 7. Partage public : tunnel, version figée isolée, passerelle à mot de passe, commandes, interface, test depuis Internet.
 8. Plus tard, quand un domaine existe : mode `domain` avec Caddy, et un tunnel nommé sur ce domaine à la place de Quick Tunnel.
