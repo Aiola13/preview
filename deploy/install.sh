@@ -17,6 +17,7 @@
 #   sudo deploy/install.sh check             vérifie l'installation, sans rien modifier
 #   sudo deploy/install.sh access-deps       nftables (le paquet seul, son service reste désactivé)
 #   sudo deploy/install.sh shell             tmux, pour le shell de l'interface
+#   sudo deploy/install.sh github            gh (paquet Debian), pour pousser sur GitHub
 #   sudo deploy/install.sh access            service root preview-access, mot de passe d'accès,
 #                                            pare-feu de wg0 à l'essai (retiré seul après 3 min sans confirmation)
 #   sudo deploy/install.sh access-confirm    confirme le pare-feu de wg0 (aussi possible depuis la page Accès)
@@ -562,6 +563,18 @@ cmd_shell() {
   tmux -V
 }
 
+# github : la CLI GitHub, depuis les dépôts Debian (pas de dépôt tiers).
+# Facultatif, hors de all. La connexion (gh auth login) se fait ensuite en
+# tant que dev, par l'utilisateur lui-même : le jeton reste dans
+# ~/.config/gh de dev, lisible par tout ce qui tourne en dev, agents compris.
+cmd_github() {
+  if ! command -v gh >/dev/null; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gh
+  fi
+  gh --version | head -1
+}
+
 # playwright : le navigateur vient de Debian (mises à jour de sécurité par
 # apt) ; Playwright lui-même est installé en tant que dev, en version fixée.
 cmd_playwright() {
@@ -748,6 +761,7 @@ case "${1:-}" in
   wg-add)    cmd_wg_add "${2:-}" "${3:-admin}" ;;
   access-deps) cmd_access_deps ;;
   shell)     cmd_shell ;;
+  github)    cmd_github ;;
   access)    cmd_access ;;
   access-confirm) cmd_access_confirm ;;
   access-off) cmd_access_off ;;
